@@ -1,0 +1,255 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Barlow Condensed", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body {
+    overflow-x: clip;
+  }
+
+  html {
+    font-family: var(--font-body);
+    background-color: #f4f7f6;
+    color: #0f172a;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+
+  html.dark {
+    background-color: #060a12;
+    color: #f1f5f9;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Compositor-only (transform + opacity) animations for smooth scrolling */
+@keyframes prediction-card-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.97) translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes verdict-strip-pulse {
+  0% {
+    opacity: 0.78;
+    transform: scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.apex-verdict-strong {
+  --verdict-border-peak: rgba(16, 185, 129, 0.72);
+}
+
+.dark .apex-verdict-strong {
+  --verdict-border-peak: rgba(34, 211, 238, 0.76);
+}
+
+.apex-verdict-lean {
+  --verdict-border-peak: rgba(59, 130, 246, 0.68);
+}
+
+.dark .apex-verdict-lean {
+  --verdict-border-peak: rgba(56, 189, 248, 0.72);
+}
+
+.apex-verdict-skip {
+  --verdict-border-peak: rgba(245, 158, 11, 0.7);
+}
+
+.animate-prediction-enter {
+  animation: prediction-card-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: center top;
+}
+
+.animate-verdict-strip-pulse {
+  animation: verdict-strip-pulse 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.apex-prediction-card {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease;
+}
+
+.apex-prediction-card:hover {
+  transform: translate3d(0, -1px, 0);
+}
+
+.apex-nav-link {
+  position: relative;
+  transition: color 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.apex-nav-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background-color: #059669;
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark .apex-nav-link::after {
+  background-color: #34d399;
+}
+
+.apex-nav-link:hover::after,
+.apex-nav-link[data-active="true"]::after {
+  transform: scaleX(1);
+}
+
+.apex-surface-lift {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms ease, background-color 180ms ease;
+}
+
+.apex-surface-lift:hover {
+  transform: translate3d(0, -2px, 0);
+}
+
+html.dark body {
+  letter-spacing: 0.008em;
+}
+
+@keyframes memory-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.animate-memory-countdown {
+  animation: memory-toast-countdown 6s linear forwards;
+  transform-origin: left center;
+}
+
+.memory-shortcut-hint {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .memory-shortcut-hint {
+    display: inline-flex;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-prediction-enter,
+  .animate-verdict-strip-pulse,
+  .animate-memory-countdown {
+    animation: none;
+  }
+
+  .apex-prediction-card,
+  .apex-nav-link,
+  .apex-nav-link::after,
+  .apex-surface-lift {
+    transition: none;
+  }
+
+  .apex-prediction-card:hover,
+  .apex-surface-lift:hover {
+    transform: none;
+  }
+}
+
+/* Signature gold-emerald broadcast hairline rule for flagship cards */
+.apex-broadcast-rule {
+  position: relative;
+}
+
+.apex-broadcast-rule::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.9) 0%, rgba(245, 158, 11, 0.72) 52%, rgba(16, 185, 129, 0.45) 100%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Consistent accessible focus ring across keyboard navigation */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid rgba(5, 150, 105, 0.75);
+  outline-offset: 2px;
+}
+
+html.dark button:focus-visible,
+html.dark a:focus-visible,
+html.dark input:focus-visible,
+html.dark select:focus-visible,
+html.dark textarea:focus-visible {
+  outline-color: rgba(52, 211, 153, 0.8);
+}
+
+/* Refined thin scrollbars for dense data tables & panels */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+
+html.dark * {
+  scrollbar-color: rgba(71, 85, 105, 0.65) transparent;
+}

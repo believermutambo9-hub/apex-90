@@ -1,0 +1,180 @@
+/* ==========================================================================
+   Apex 90 (APEX90) — Animated Broadcast Studio Background & Frosted Layer
+   Primary: High-resolution studio host photograph with GPU Ken Burns motion
+   Overlay: Subtle ambient scan sweep + floating cyan/gold dust particles
+   ========================================================================== */
+
+.apex-bg-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #060a12;
+  user-select: none;
+  transform: translateZ(0);
+}
+
+.apex-bg-photo-wrap {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+  transform: translate3d(0, 0, 0) scale(1.03);
+}
+
+.apex-bg-photo,
+.apex-bg-video,
+.apex-bg-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.apex-bg-photo {
+  object-fit: cover;
+  object-position: center 18%;
+  opacity: 0.74;
+  z-index: 0;
+  will-change: transform, opacity;
+  animation: apex-studio-kenburns 22s ease-in-out infinite alternate;
+}
+
+.apex-bg-scan-sweep {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgba(34, 211, 238, 0.08) 44%,
+    rgba(250, 204, 21, 0.07) 52%,
+    transparent 74%
+  );
+  background-size: 220% 220%;
+  animation: apex-studio-sweep 14s ease-in-out infinite;
+  mix-blend-mode: screen;
+}
+
+.apex-bg-video {
+  object-fit: cover;
+  object-position: center 26%;
+  opacity: 0.78;
+  z-index: 0;
+}
+
+.apex-bg-canvas {
+  display: none;
+  z-index: 2;
+}
+
+.apex-bg-canvas.apex-bg-canvas-active {
+  display: block;
+}
+
+.apex-bg-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 88% 76% at 50% 30%,
+      rgba(6, 10, 18, 0.22) 0%,
+      rgba(6, 10, 18, 0.62) 64%,
+      rgba(6, 10, 18, 0.92) 100%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(6, 10, 18, 0.56) 0%,
+      rgba(6, 10, 18, 0.38) 45%,
+      rgba(6, 10, 18, 0.86) 100%
+    );
+}
+
+/* Soft daylight veil when light mode is explicitly toggled */
+html:not(.dark) .apex-bg-photo,
+html:not(.dark) .apex-bg-video,
+html:not(.dark) .apex-bg-canvas {
+  opacity: 0.14;
+}
+
+html:not(.dark) .apex-bg-scan-sweep {
+  opacity: 0.16;
+}
+
+html:not(.dark) .apex-bg-vignette {
+  background: linear-gradient(
+    180deg,
+    rgba(248, 250, 252, 0.86) 0%,
+    rgba(244, 247, 246, 0.9) 55%,
+    rgba(238, 242, 246, 0.95) 100%
+  );
+}
+
+/* Foreground Stacking & Frosted Glass Surfaces */
+.slip-card,
+.tracker-shell,
+.app-container,
+main {
+  position: relative;
+  z-index: 1;
+}
+
+.dark .slip-card,
+.dark .tracker-shell,
+.dark .app-container,
+.slip-card.apex-frosted-dark,
+.tracker-shell.apex-frosted-dark,
+.app-container.apex-frosted-dark {
+  background-color: rgba(11, 17, 30, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+html:not(.dark) .slip-card,
+html:not(.dark) .tracker-shell,
+html:not(.dark) .app-container {
+  background-color: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+@keyframes apex-studio-kenburns {
+  0% {
+    transform: scale(1.01) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.075) translate3d(-1.2%, -0.8%, 0);
+  }
+}
+
+@keyframes apex-studio-sweep {
+  0% {
+    background-position: 0% 50%;
+    opacity: 0.45;
+  }
+  50% {
+    background-position: 100% 50%;
+    opacity: 0.85;
+  }
+  100% {
+    background-position: 0% 50%;
+    opacity: 0.45;
+  }
+}
+
+/* Reduced Motion Accessibility Compliance */
+@media (prefers-reduced-motion: reduce) {
+  .apex-bg-photo,
+  .apex-bg-video,
+  .apex-bg-scan-sweep {
+    animation: none !important;
+    transform: none !important;
+  }
+}
