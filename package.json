@@ -17,7 +17,8 @@
     "normalize:history-teams": "node scripts/normalizeHistoryTeams.js",
     "bootstrap:turso": "node scripts/bootstrapTurso.js",
     "migrate:turso": "node scripts/migrateSqliteToTurso.js",
-    "test:storage-driver": "node scripts/testLibsqlCompat.js"
+    "test:storage-driver": "node scripts/testLibsqlCompat.js",
+    "test:turso-bootstrap": "node scripts/testTursoBootstrap.js"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
