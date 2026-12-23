@@ -4107,6 +4107,7 @@ export function getTeamHistoricalMatches(teamName, limit = 25, beforeIso = '') {
     .slice(0, cap);
 }
 
+/** @returns {Array<{match_id?: unknown, date?: unknown, competition?: unknown, home_team?: unknown, away_team?: unknown, raw_summary?: unknown}>} */
 export function getScheduledUpcomingFromMemory({ fromDate = '', limit = 40 } = {}) {
   adapter.init();
   const minDate = fromDate || new Date().toISOString().slice(0, 10);
