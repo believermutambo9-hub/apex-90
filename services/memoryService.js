@@ -223,6 +223,7 @@ class MemoryDatabaseAdapter {
   constructor() {
     this.initialized = false;
     this.mode = 'json';
+    this.storageProvider = 'json';
     this.db = null;
     this.teamDirectory = null;
     this.statsCache = null;
@@ -790,10 +791,36 @@ class MemoryDatabaseAdapter {
     if (this.initialized) return;
     ensureDataDir();
     this.pruneStaleCorruptFiles();
-    try {
+    const tursoUrl = String(process.env.TURSO_DATABASE_URL || '').trim();
+    const tursoAuthToken = String(process.env.TURSO_AUTH_TOKEN || '').trim();
+    const tursoConfigured = Boolean(tursoUrl || tursoAuthToken);
+
+    const openDatabase = () => {
+      if (tursoConfigured) {
+        if (!tursoUrl || !tursoAuthToken) {
+          throw new Error('TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must both be configured.');
+        }
+        const LibsqlDatabase = require('libsql');
+        const syncPeriod = Math.max(
+          15,
+          Math.min(3600, Number(process.env.TURSO_SYNC_PERIOD_SECONDS) || 60),
+        );
+        const replica = new LibsqlDatabase(DB_PATH, {
+          syncUrl: tursoUrl,
+          authToken: tursoAuthToken,
+          syncPeriod,
+        });
+        replica.sync();
+        return replica;
+      }
+
       const sqlite = require('node:sqlite');
-      if (sqlite?.DatabaseSync) {
-        let candidateDb = new sqlite.DatabaseSync(DB_PATH);
+      return sqlite?.DatabaseSync ? new sqlite.DatabaseSync(DB_PATH) : null;
+    };
+
+    try {
+      let candidateDb = openDatabase();
+      if (candidateDb) {
         try {
           candidateDb.exec('PRAGMA busy_timeout = 10000;');
         } catch {
@@ -835,7 +862,8 @@ class MemoryDatabaseAdapter {
             // Ignore close failure
           }
           this.quarantineCorruptDbFiles();
-          candidateDb = new sqlite.DatabaseSync(DB_PATH);
+          candidateDb = openDatabase();
+          if (!candidateDb) throw new Error('SQLite-compatible database driver is unavailable.');
           try {
             candidateDb.exec('PRAGMA busy_timeout = 10000;');
           } catch {
@@ -850,18 +878,19 @@ class MemoryDatabaseAdapter {
         this.ensureLiveMatchesStateColumns();
         this.ensureVerifiedArchiveColumns();
         this.mode = 'sqlite';
+        this.storageProvider = tursoConfigured ? 'turso' : 'sqlite';
         this.initialized = true;
         if (!this._shutdownHookRegistered) {
           this._shutdownHookRegistered = true;
           process.once('SIGTERM', () => this.checkpointAndClose());
           process.once('SIGINT', () => this.checkpointAndClose());
         }
-        logger.memory('INIT', 'SQLite', `Tables ready (WAL) at ${DB_PATH}`);
+        logger.memory('INIT', this.storageProvider.toUpperCase(), `Tables ready (WAL) at ${DB_PATH}`);
         return;
       }
     } catch (err) {
       logger.warn('SQLite initialization failed', err?.message || err);
-      if (String(process.env.FOOTBALL_DB_PATH || '').trim()) {
+      if (tursoConfigured || String(process.env.FOOTBALL_DB_PATH || '').trim()) {
         throw new Error(
           `Configured persistent SQLite storage could not be initialized at "${DB_PATH}". Refusing to silently switch storage modes.`,
           { cause: err },
@@ -899,6 +928,7 @@ class MemoryDatabaseAdapter {
         provider_cooldowns: [],
       };
     }
+    this.storageProvider = 'json';
     this.initialized = true;
     logger.memory('INIT', 'JSON-FALLBACK', `Store ready at ${JSON_FALLBACK_PATH}`);
   }
@@ -2067,7 +2097,7 @@ class MemoryDatabaseAdapter {
 const adapter = new MemoryDatabaseAdapter();
 
 /**
- * Returns the single shared SQLite DatabaseSync connection (after ensuring
+ * Returns the single shared synchronous SQLite-compatible connection (after ensuring
  * idempotent schema creation), or null if running in JSON fallback mode.
  */
 export function getDb() {
@@ -2080,6 +2110,7 @@ export function ensureMemoryReady() {
   return {
     ready: adapter.initialized,
     mode: adapter.mode,
+    provider: adapter.storageProvider,
     dbPath: adapter.mode === 'sqlite' ? DB_PATH : JSON_FALLBACK_PATH,
   };
 }
