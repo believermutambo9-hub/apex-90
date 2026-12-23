@@ -25,7 +25,7 @@ jobs:
         run: npm run test:storage-driver
 
       - name: Check Turso bootstrap scripts
-        run: node --check scripts/migrateSqliteToTurso.js && node --check scripts/bootstrapTurso.js
+        run: node --check scripts/migrateSqliteToTurso.js && node --check scripts/bootstrapTurso.js && npm run test:turso-bootstrap
 
       - name: Type-check
         run: npm run lint
