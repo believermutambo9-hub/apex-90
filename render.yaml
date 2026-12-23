@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: apex-90
+    runtime: docker
+    region: frankfurt
+    plan: 0.5c-512mb
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: off
+    healthCheckPath: /health
+    disk:
+      name: apex-90-football-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FOOTBALL_DB_PATH
+        value: /app/data/football_memory.db
+      - key: APP_TIMEZONE
+        value: Africa/Lusaka
+      - key: DEFAULT_LOCALE
+        value: en-ZM
+      - key: AUTO_SETTLE_ENABLED
+        value: "true"
+      - key: AUTO_SETTLE_INTERVAL_MS
+        value: "1800000"
+      - key: AUTO_SETTLE_MIN_MATCH_AGE_HOURS
+        value: "2.5"
+      - key: AUTO_SETTLE_MAX_BATCH
+        value: "10"
+      - key: GEMINI_API_KEY
+        sync: false
