@@ -805,6 +805,30 @@ class MemoryDatabaseAdapter {
           15,
           Math.min(3600, Number(process.env.TURSO_SYNC_PERIOD_SECONDS) || 60),
         );
+
+        // Render's /tmp replica is only a disposable cache. If a previous process
+        // was terminated during a sync, its WAL can retain a revision that no
+        // longer matches Turso Cloud. Never replay that stale WAL on a fresh boot:
+        // preserve the files for diagnosis and bootstrap a clean replica from the
+        // authoritative remote database instead.
+        const resolvedDbPath = path.resolve(DB_PATH);
+        const tmpRoot = path.resolve(os.tmpdir()) + path.sep;
+        if (resolvedDbPath.startsWith(tmpRoot)) {
+          const staleSuffix = `.stale-${Date.now()}`;
+          for (const candidate of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+            if (!fs.existsSync(candidate)) continue;
+            try {
+              fs.renameSync(candidate, `${candidate}${staleSuffix}`);
+              logger.warn('Preserved previous disposable Turso replica cache', candidate);
+            } catch (renameError) {
+              throw new Error(
+                `Could not safely reset stale Turso replica cache at "${candidate}".`,
+                { cause: renameError },
+              );
+            }
+          }
+        }
+
         const replica = new LibsqlDatabase(DB_PATH, {
           syncUrl: tursoUrl,
           authToken: tursoAuthToken,
