@@ -10,8 +10,9 @@ const authToken = String(process.env.TURSO_AUTH_TOKEN || '').trim();
 if (!databaseUrl && !authToken) {
   console.info('[Turso bootstrap] No Turso credentials configured; keeping local SQLite storage.');
 } else {
-  if (!databaseUrl || !authToken) {
-    throw new Error('Both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required. No storage fallback was attempted.');
+  const localFileTarget = databaseUrl.startsWith('file:');
+  if (!databaseUrl || (!authToken && !localFileTarget)) {
+    throw new Error('TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required for remote Turso storage. No storage fallback was attempted.');
   }
 
   const seedPath = path.resolve(
@@ -22,7 +23,7 @@ if (!databaseUrl && !authToken) {
   }
 
   const source = new DatabaseSync(seedPath);
-  const client = createClient({ url: databaseUrl, authToken });
+  const client = createClient({ url: databaseUrl, ...(authToken ? { authToken } : {}) });
 
   const quoteIdentifier = (value) => `"${String(value).replace(/"/g, '""')}"`;
   const readCount = (value) => {
