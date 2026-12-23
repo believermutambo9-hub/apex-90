@@ -50,12 +50,12 @@ function resolveDbPath() {
     const resolvedConfigured = path.isAbsolute(configured)
       ? configured
       : path.resolve(process.cwd(), configured);
-    if (isWritableDbCandidate(resolvedConfigured)) {
-      return resolvedConfigured;
+    if (!isWritableDbCandidate(resolvedConfigured)) {
+      throw new Error(
+        `Configured FOOTBALL_DB_PATH "${resolvedConfigured}" is not writable; refusing to use ephemeral fallback storage.`,
+      );
     }
-    logger.warn(
-      `Configured FOOTBALL_DB_PATH "${resolvedConfigured}" is not writable; falling back to "${defaultLocalPath}"`,
-    );
+    return resolvedConfigured;
   }
 
   if (isWritableDbCandidate(defaultLocalPath)) {
@@ -743,35 +743,31 @@ class MemoryDatabaseAdapter {
   }
 
   pruneStaleCorruptFiles() {
-    try {
-      const baseName = path.basename(DB_PATH);
-      const entries = fs.readdirSync(DATA_DIR);
-      for (const name of entries) {
-        if (name.startsWith(`${baseName}.corrupt.`) || name.startsWith(`${baseName}-wal.corrupt.`) || name.startsWith(`${baseName}-shm.corrupt.`)) {
-          try {
-            fs.unlinkSync(path.join(DATA_DIR, name));
-          } catch {
-            // Ignore stale corrupt cleanup failures
-          }
-        }
-      }
-    } catch {
-      // Ignore directory scan failure
-    }
+    // Intentionally retain quarantined SQLite files. They may contain recoverable
+    // historical data and must not be automatically deleted during startup.
   }
 
   quarantineCorruptDbFiles() {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
       const target = `${DB_PATH}${suffix}`;
+      if (!fs.existsSync(target)) continue;
+
+      let quarantinePath = `${target}.corrupt.${timestamp}`;
+      let sequence = 1;
+      while (fs.existsSync(quarantinePath)) {
+        quarantinePath = `${target}.corrupt.${timestamp}.${sequence}`;
+        sequence += 1;
+      }
+
       try {
-        if (fs.existsSync(target)) {
-          fs.unlinkSync(target);
-        }
-      } catch {
-        // Ignore cleanup errors
+        fs.renameSync(target, quarantinePath);
+        logger.warn('SQLite corrupt file preserved for manual recovery', quarantinePath);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`Could not preserve SQLite file "${target}" before recovery: ${reason}`);
       }
     }
-    this.pruneStaleCorruptFiles();
   }
 
   checkpointAndClose() {
@@ -864,7 +860,13 @@ class MemoryDatabaseAdapter {
         return;
       }
     } catch (err) {
-      logger.warn('node:sqlite unavailable, falling back to JSON store', err?.message || err);
+      logger.warn('SQLite initialization failed', err?.message || err);
+      if (String(process.env.FOOTBALL_DB_PATH || '').trim()) {
+        throw new Error(
+          `Configured persistent SQLite storage could not be initialized at "${DB_PATH}". Refusing to silently switch storage modes.`,
+          { cause: err },
+        );
+      }
     }
 
     // Load or initialize JSON fallback store
