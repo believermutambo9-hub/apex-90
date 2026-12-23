@@ -23,6 +23,9 @@ if (!databaseUrl && !authToken) {
     throw new Error(`Turso bootstrap seed database was not found at "${seedPath}".`);
   }
 
+  // SQLite shared-memory files are process-local indexes, not durable database data.
+  // Never reuse a checked-in or copied -shm file; SQLite rebuilds it from the main DB and WAL.
+  fs.rmSync(`${seedPath}-shm`, { force: true });
   let source = new DatabaseSync(seedPath);
   let client = null;
   let recoveryPath = null;
