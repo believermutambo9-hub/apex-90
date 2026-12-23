@@ -12,6 +12,10 @@ if (!fs.existsSync(seedPath)) {
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex90-turso-test-'));
 const targetPath = path.join(tempDir, 'turso-test.db');
+const sourceSnapshotPath = path.join(tempDir, 'source-main-only.db');
+// Mirror the migration's main-file-only policy; don't let a corrupt tracked WAL
+// alter the source counts used by the verification test.
+fs.copyFileSync(seedPath, sourceSnapshotPath);
 const runMigration = () => spawnSync(
   process.execPath,
   ['scripts/migrateSqliteToTurso.js'],
@@ -38,7 +42,7 @@ try {
     throw new Error(`Idempotency test failed:\n${second.stdout}\n${second.stderr}`);
   }
 
-  const source = new DatabaseSync(seedPath);
+  const source = new DatabaseSync(sourceSnapshotPath);
   const target = new DatabaseSync(targetPath);
   try {
     const sourceTables = source.prepare(
