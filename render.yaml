@@ -6,7 +6,7 @@ services:
     plan: 0.5c-512mb
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    autoDeployTrigger: off
+    autoDeployTrigger: 'off'
     healthCheckPath: /health
     disk:
       name: apex-90-football-data
