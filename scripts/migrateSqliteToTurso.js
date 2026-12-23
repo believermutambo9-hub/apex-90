@@ -23,14 +23,11 @@ if (!databaseUrl && !authToken) {
     throw new Error(`Turso bootstrap seed database was not found at "${seedPath}".`);
   }
 
-  // Work on an isolated copy. The -shm file is a disposable process-local index;
-  // copy the main DB and WAL only, then let SQLite rebuild shared memory safely.
+  // Work from the validated main database only. A damaged or stale WAL must never
+  // be replayed into the migration; transient WAL-only cache rows are intentionally excluded.
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex90-seed-stage-'));
   const stagingPath = path.join(stagingDir, path.basename(seedPath));
   fs.copyFileSync(seedPath, stagingPath);
-  if (fs.existsSync(`${seedPath}-wal`)) {
-    fs.copyFileSync(`${seedPath}-wal`, `${stagingPath}-wal`);
-  }
   let source = new DatabaseSync(stagingPath);
   let client = null;
   let recoveryPath = null;
