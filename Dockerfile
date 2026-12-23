@@ -22,9 +22,11 @@ COPY --from=build /app/services ./services
 COPY --from=build /app/src ./src
 COPY --from=build /app/routes ./routes
 COPY --from=build /app/utils ./utils
+COPY --from=build /app/scripts ./scripts
+COPY --from=build /app/data ./seed
 COPY --from=build /app/dist ./dist
 
-# The Render persistent disk will be mounted here at runtime.
+# Local Turso embedded-replica files are disposable; durable records live in Turso Cloud.
 RUN mkdir -p /app/data
 
 EXPOSE 3000
