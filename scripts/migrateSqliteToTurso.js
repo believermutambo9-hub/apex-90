@@ -23,10 +23,15 @@ if (!databaseUrl && !authToken) {
     throw new Error(`Turso bootstrap seed database was not found at "${seedPath}".`);
   }
 
-  // SQLite shared-memory files are process-local indexes, not durable database data.
-  // Never reuse a checked-in or copied -shm file; SQLite rebuilds it from the main DB and WAL.
-  fs.rmSync(`${seedPath}-shm`, { force: true });
-  let source = new DatabaseSync(seedPath);
+  // Work on an isolated copy. The -shm file is a disposable process-local index;
+  // copy the main DB and WAL only, then let SQLite rebuild shared memory safely.
+  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex90-seed-stage-'));
+  const stagingPath = path.join(stagingDir, path.basename(seedPath));
+  fs.copyFileSync(seedPath, stagingPath);
+  if (fs.existsSync(`${seedPath}-wal`)) {
+    fs.copyFileSync(`${seedPath}-wal`, `${stagingPath}-wal`);
+  }
+  let source = new DatabaseSync(stagingPath);
   let client = null;
   let recoveryPath = null;
 
@@ -44,12 +49,18 @@ if (!databaseUrl && !authToken) {
       database.prepare('PRAGMA quick_check').all()
         .map((row) => String(Object.values(row || {})[0] || '').trim())
         .filter(Boolean);
+    const checkpoint = source.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    const checkpointBusy = Number(checkpoint?.busy || 0);
+    if (checkpointBusy !== 0) {
+      throw new Error(`Could not safely checkpoint the staged SQLite WAL (busy=${checkpointBusy}).`);
+    }
+
     const initialCheck = quickCheck(source);
     if (initialCheck.length !== 1 || initialCheck[0].toLowerCase() !== 'ok') {
       console.warn(
-        `[Turso bootstrap] Seed quick_check reported issues; attempting a separate recovery copy: ${initialCheck.slice(0, 4).join('; ') || 'no result'}`,
+        `[Turso bootstrap] Seed quick_check reported issues after WAL checkpoint; attempting a separate recovery copy: ${initialCheck.slice(0, 4).join('; ') || 'no result'}`,
       );
-      recoveryPath = path.join(os.tmpdir(), `apex90-seed-recovery-${process.pid}-${Date.now()}.db`);
+      recoveryPath = path.join(stagingDir, 'recovered.db');
       const escapedRecoveryPath = recoveryPath.replace(/'/g, "''");
       source.exec(`VACUUM INTO '${escapedRecoveryPath}'`);
       const recovered = new DatabaseSync(recoveryPath);
@@ -186,10 +197,6 @@ if (!databaseUrl && !authToken) {
   } finally {
     source.close();
     if (client) client.close();
-    if (recoveryPath) {
-      for (const suffix of ['', '-wal', '-shm', '-journal']) {
-        fs.rmSync(`${recoveryPath}${suffix}`, { force: true });
-      }
-    }
+    fs.rmSync(stagingDir, { recursive: true, force: true });
   }
 }
