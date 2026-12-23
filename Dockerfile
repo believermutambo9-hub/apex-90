@@ -25,6 +25,7 @@ COPY --from=build /app/utils ./utils
 COPY --from=build /app/scripts ./scripts
 COPY --from=build /app/data ./seed
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/firebase-applet-config.json ./firebase-applet-config.json
 
 # Local Turso embedded-replica files are disposable; durable records live in Turso Cloud.
 RUN mkdir -p /app/data
