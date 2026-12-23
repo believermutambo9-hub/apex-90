@@ -22,6 +22,7 @@ COPY --from=build /app/services ./services
 COPY --from=build /app/src ./src
 COPY --from=build /app/routes ./routes
 COPY --from=build /app/utils ./utils
+COPY --from=build /app/config ./config
 COPY --from=build /app/scripts ./scripts
 COPY --from=build /app/data ./seed
 COPY --from=build /app/dist ./dist
