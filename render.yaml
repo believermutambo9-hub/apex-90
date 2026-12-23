@@ -3,20 +3,24 @@ services:
     name: apex-90
     runtime: docker
     region: frankfurt
-    plan: 0.5c-512mb
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     autoDeployTrigger: 'off'
     healthCheckPath: /health
-    disk:
-      name: apex-90-football-data
-      mountPath: /app/data
-      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: FOOTBALL_DB_PATH
-        value: /app/data/football_memory.db
+        value: /tmp/apex90-turso-replica.db
+      - key: TURSO_DATABASE_URL
+        value: libsql://apex-90-believermutambo9.aws-eu-central-1.turso.io
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: TURSO_SEED_DB_PATH
+        value: /app/seed/football_memory.db
+      - key: TURSO_SYNC_PERIOD_SECONDS
+        value: "60"
       - key: APP_TIMEZONE
         value: Africa/Lusaka
       - key: DEFAULT_LOCALE
