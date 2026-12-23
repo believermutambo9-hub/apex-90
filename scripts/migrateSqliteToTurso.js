@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { createClient } from '@libsql/client';
 
@@ -22,8 +23,9 @@ if (!databaseUrl && !authToken) {
     throw new Error(`Turso bootstrap seed database was not found at "${seedPath}".`);
   }
 
-  const source = new DatabaseSync(seedPath);
-  const client = createClient({ url: databaseUrl, ...(authToken ? { authToken } : {}) });
+  let source = new DatabaseSync(seedPath);
+  let client = null;
+  let recoveryPath = null;
 
   const quoteIdentifier = (value) => `"${String(value).replace(/"/g, '""')}"`;
   const readCount = (value) => {
@@ -35,12 +37,51 @@ if (!databaseUrl && !authToken) {
   };
 
   try {
-    const check = source.prepare('PRAGMA quick_check').get();
-    const checkValue = String(check ? Object.values(check)[0] : '').toLowerCase();
-    if (checkValue !== 'ok') {
-      throw new Error(`Seed SQLite database failed PRAGMA quick_check: ${checkValue || 'no result'}`);
+    const quickCheck = (database) =>
+      database.prepare('PRAGMA quick_check').all()
+        .map((row) => String(Object.values(row || {})[0] || '').trim())
+        .filter(Boolean);
+    const initialCheck = quickCheck(source);
+    if (initialCheck.length !== 1 || initialCheck[0].toLowerCase() !== 'ok') {
+      console.warn(
+        `[Turso bootstrap] Seed quick_check reported issues; attempting a separate recovery copy: ${initialCheck.slice(0, 4).join('; ') || 'no result'}`,
+      );
+      recoveryPath = path.join(os.tmpdir(), `apex90-seed-recovery-${process.pid}-${Date.now()}.db`);
+      const escapedRecoveryPath = recoveryPath.replace(/'/g, "''");
+      source.exec(`VACUUM INTO '${escapedRecoveryPath}'`);
+      const recovered = new DatabaseSync(recoveryPath);
+      const recoveredCheck = quickCheck(recovered);
+      if (recoveredCheck.length !== 1 || recoveredCheck[0].toLowerCase() !== 'ok') {
+        recovered.close();
+        throw new Error(
+          `Seed SQLite recovery copy also failed quick_check: ${recoveredCheck.slice(0, 4).join('; ') || 'no result'}`,
+        );
+      }
+
+      const tableNames = source.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+      ).all().map((row) => String(row.name));
+      for (const tableName of tableNames) {
+        const quotedTable = quoteIdentifier(tableName);
+        const originalCount = readCount(
+          source.prepare(`SELECT COUNT(*) AS count FROM ${quotedTable}`).get().count,
+        );
+        const recoveredCount = readCount(
+          recovered.prepare(`SELECT COUNT(*) AS count FROM ${quotedTable}`).get().count,
+        );
+        if (originalCount !== recoveredCount) {
+          recovered.close();
+          throw new Error(
+            `Recovery row-count verification failed for ${tableName}: original=${originalCount}, recovered=${recoveredCount}.`,
+          );
+        }
+      }
+      source.close();
+      source = recovered;
+      console.info('[Turso bootstrap] Recovered seed copy passed integrity and row-count checks; original file was not overwritten.');
     }
 
+    client = createClient({ url: databaseUrl, ...(authToken ? { authToken } : {}) });
     const remoteTablesResult = await client.execute(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     );
@@ -141,6 +182,11 @@ if (!databaseUrl && !authToken) {
     }
   } finally {
     source.close();
-    await client.close();
+    if (client) client.close();
+    if (recoveryPath) {
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        fs.rmSync(`${recoveryPath}${suffix}`, { force: true });
+      }
+    }
   }
 }
