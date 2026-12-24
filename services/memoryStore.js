@@ -8,7 +8,7 @@
  * safe LIKE + token keyword ranking (zero FTS5 dependency), and JSON backup/restore.
  */
 
-import { getDb, ensureMemoryReady } from './memoryService.js';
+import { getDb, ensureMemoryReady, runInDatabaseTransaction } from './memoryService.js';
 import { logger } from './logger.js';
 import { TIMEZONE } from './zambiaTime.js';
 
@@ -404,15 +404,13 @@ export function deleteUnpinnedAgentMemories() {
   if (!db) return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
 
   const clearedAtCat = formatMemoryTimestampCat();
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  return runInDatabaseTransaction(db, () => {
     const delInfo = db
       .prepare(`DELETE FROM agent_memories WHERE COALESCE(is_pinned, 0) = 0`)
       .run();
     const pinnedRow = db
       .prepare(`SELECT COUNT(*) AS cnt FROM agent_memories WHERE COALESCE(is_pinned, 0) = 1`)
       .get();
-    db.exec('COMMIT');
 
     const deleted = Number(delInfo?.changes || 0);
     const remainingPinned = Number(pinnedRow?.cnt || 0);
@@ -423,14 +421,7 @@ export function deleteUnpinnedAgentMemories() {
       remainingPinned,
       clearedAtCat,
     };
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
-  }
+  });
 }
 
 export function exportAllAgentMemories() {
@@ -483,8 +474,7 @@ export function importAgentMemoriesBatch(rawMemories = []) {
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  runInDatabaseTransaction(db, () => {
     for (const item of rawMemories) {
       if (!item || typeof item !== 'object') {
         invalid += 1;
@@ -542,15 +532,7 @@ export function importAgentMemoriesBatch(rawMemories = []) {
       imported += 1;
     }
 
-    db.exec('COMMIT');
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback failure
-    }
-    throw err;
-  }
+  });
 
   logger.mem('IMPORT', `imported=${imported}, skipped=${skipped}, invalid=${invalid}, total=${total}`);
   return {
