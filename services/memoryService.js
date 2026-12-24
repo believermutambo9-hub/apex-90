@@ -839,7 +839,10 @@ class MemoryDatabaseAdapter {
               const checkVal = tursoConfigured
                 ? String(qc?.check_value ?? '').toLowerCase()
                 : qc ? String(Object.values(qc)[0] || '').toLowerCase() : '';
-              return { healthy: checkVal === 'ok', busy: false };
+              return {
+                healthy: tursoConfigured ? checkVal === '1' : checkVal === 'ok',
+                busy: false,
+              };
             } catch (err) {
               const msg = String(err?.message || '').toLowerCase();
               const isBusy =
@@ -859,6 +862,9 @@ class MemoryDatabaseAdapter {
 
         const checkRes = runQuickCheck(candidateDb);
         if (!checkRes.healthy && !checkRes.busy) {
+          if (tursoConfigured) {
+            throw new Error(`Turso remote connectivity check failed: ${checkRes.error || 'SELECT 1 returned an unexpected result'}`);
+          }
           logger.info(
             'SQLite integrity recovery: rebuilding clean store',
             checkRes.error || DB_PATH,
