@@ -434,12 +434,17 @@ class MemoryDatabaseAdapter {
   }
 
   createSchemaAndIndexes() {
+    // WAL and connection pragmas apply only to local SQLite files. A direct
+    // Turso connection is server-managed and must not be configured as a local WAL.
+    if (this.storageProvider !== 'turso') {
+      this.db.exec(`
+        PRAGMA busy_timeout = 10000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+      `);
+    }
     this.db.exec(`
-      PRAGMA busy_timeout = 10000;
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA temp_store = MEMORY;
-
       CREATE TABLE IF NOT EXISTS match_history (
         match_id TEXT PRIMARY KEY,
         date TEXT NOT NULL,
@@ -773,10 +778,12 @@ class MemoryDatabaseAdapter {
 
   checkpointAndClose() {
     if (this.mode !== 'sqlite' || !this.db) return;
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Non-fatal during shutdown
+    if (this.storageProvider !== 'turso') {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Non-fatal during shutdown
+      }
     }
     try {
       this.db.close();
@@ -800,45 +807,12 @@ class MemoryDatabaseAdapter {
         if (!tursoUrl || !tursoAuthToken) {
           throw new Error('TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must both be configured.');
         }
+
+        // Use one authoritative remote connection instead of a local embedded
+        // replica. Rolling deploys can briefly run old and new instances together;
+        // independent replica WALs then conflict while syncing to the same database.
         const LibsqlDatabase = require('libsql');
-        const syncPeriod = Math.max(
-          15,
-          Math.min(3600, Number(process.env.TURSO_SYNC_PERIOD_SECONDS) || 60),
-        );
-
-        // Render's /tmp replica is only a disposable cache. If a previous process
-        // was terminated during a sync, its WAL can retain a revision that no
-        // longer matches Turso Cloud. Never replay that stale WAL on a fresh boot:
-        // preserve the files for diagnosis and bootstrap a clean replica from the
-        // authoritative remote database instead.
-        const resolvedDbPath = path.resolve(DB_PATH);
-        const tmpRoot = path.resolve(os.tmpdir()) + path.sep;
-        if (resolvedDbPath.startsWith(tmpRoot)) {
-          const staleSuffix = `.stale-${Date.now()}`;
-          // libSQL stores replica generation metadata in a sibling `-info` file.
-          // The database and metadata must be moved together; leaving either behind
-          // makes the next bootstrap fail with "metadata file exists but db file does not".
-          for (const candidate of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`, `${DB_PATH}-info`]) {
-            if (!fs.existsSync(candidate)) continue;
-            try {
-              fs.renameSync(candidate, `${candidate}${staleSuffix}`);
-              logger.warn('Preserved previous disposable Turso replica cache', candidate);
-            } catch (renameError) {
-              throw new Error(
-                `Could not safely reset stale Turso replica cache at "${candidate}".`,
-                { cause: renameError },
-              );
-            }
-          }
-        }
-
-        const replica = new LibsqlDatabase(DB_PATH, {
-          syncUrl: tursoUrl,
-          authToken: tursoAuthToken,
-          syncPeriod,
-        });
-        replica.sync();
-        return replica;
+        return new LibsqlDatabase(tursoUrl, { authToken: tursoAuthToken });
       }
 
       const sqlite = require('node:sqlite');
@@ -848,18 +822,27 @@ class MemoryDatabaseAdapter {
     try {
       let candidateDb = openDatabase();
       if (candidateDb) {
-        try {
-          candidateDb.exec('PRAGMA busy_timeout = 10000;');
-        } catch {
-          // Non-fatal
+        if (!tursoConfigured) {
+          try {
+            candidateDb.exec('PRAGMA busy_timeout = 10000;');
+          } catch {
+            // Non-fatal
+          }
         }
 
         const runQuickCheck = (dbHandle) => {
           for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
-              const qc = dbHandle.prepare(`PRAGMA quick_check`).get();
-              const checkVal = qc ? String(Object.values(qc)[0] || '').toLowerCase() : '';
-              return { healthy: checkVal === 'ok', busy: false };
+              const qc = tursoConfigured
+                ? dbHandle.prepare('SELECT 1 AS check_value').get()
+                : dbHandle.prepare(`PRAGMA quick_check`).get();
+              const checkVal = tursoConfigured
+                ? String(qc?.check_value ?? '').toLowerCase()
+                : qc ? String(Object.values(qc)[0] || '').toLowerCase() : '';
+              return {
+                healthy: tursoConfigured ? checkVal === '1' : checkVal === 'ok',
+                busy: false,
+              };
             } catch (err) {
               const msg = String(err?.message || '').toLowerCase();
               const isBusy =
@@ -879,6 +862,9 @@ class MemoryDatabaseAdapter {
 
         const checkRes = runQuickCheck(candidateDb);
         if (!checkRes.healthy && !checkRes.busy) {
+          if (tursoConfigured) {
+            throw new Error(`Turso remote connectivity check failed: ${checkRes.error || 'SELECT 1 returned an unexpected result'}`);
+          }
           logger.info(
             'SQLite integrity recovery: rebuilding clean store',
             checkRes.error || DB_PATH,
@@ -891,28 +877,34 @@ class MemoryDatabaseAdapter {
           this.quarantineCorruptDbFiles();
           candidateDb = openDatabase();
           if (!candidateDb) throw new Error('SQLite-compatible database driver is unavailable.');
-          try {
-            candidateDb.exec('PRAGMA busy_timeout = 10000;');
-          } catch {
-            // Non-fatal
+          if (!tursoConfigured) {
+            try {
+              candidateDb.exec('PRAGMA busy_timeout = 10000;');
+            } catch {
+              // Non-fatal
+            }
           }
         }
 
         this.db = candidateDb;
+        this.storageProvider = tursoConfigured ? 'turso' : 'sqlite';
         this.createSchemaAndIndexes();
         this.ensureMatchHistoryColumns();
         this.ensurePredictionLedgerColumns();
         this.ensureLiveMatchesStateColumns();
         this.ensureVerifiedArchiveColumns();
         this.mode = 'sqlite';
-        this.storageProvider = tursoConfigured ? 'turso' : 'sqlite';
         this.initialized = true;
         if (!this._shutdownHookRegistered) {
           this._shutdownHookRegistered = true;
           process.once('SIGTERM', () => this.checkpointAndClose());
           process.once('SIGINT', () => this.checkpointAndClose());
         }
-        logger.memory('INIT', this.storageProvider.toUpperCase(), `Tables ready (WAL) at ${DB_PATH}`);
+        logger.memory(
+          'INIT',
+          this.storageProvider.toUpperCase(),
+          tursoConfigured ? 'Tables ready on the authoritative Turso database' : `Tables ready (WAL) at ${DB_PATH}`,
+        );
         return;
       }
     } catch (err) {
