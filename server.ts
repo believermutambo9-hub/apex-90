@@ -412,8 +412,16 @@ async function startServer() {
     providers: getFootballFeedStatus(),
   });
 
+  // Render's liveness probe must stay fast and independent of remote database
+  // statistics. The detailed status endpoint remains available at /api/status.
   app.get('/health', (_req: Request, res: Response) => {
-    res.json(buildStatusPayload());
+    res.status(200).json({
+      ok: true,
+      service: APEX90_BRAND.name,
+      status: 'alive',
+      uptimeSeconds: Math.round((Date.now() - bootedAt) / 1000),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/status', (_req: Request, res: Response) => {
