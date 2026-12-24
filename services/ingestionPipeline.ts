@@ -1203,7 +1203,13 @@ async function listUpcomingMatchesInMemory(options?: {
   }
 
   try {
-    const sqliteUpcoming = getScheduledUpcomingFromMemory({ limit: 40 });
+    const sqliteUpcoming = getScheduledUpcomingFromMemory({ limit: 40 }) as unknown as Array<{
+      match_id?: string | null;
+      date?: string | null;
+      competition?: string | null;
+      home_team?: string | null;
+      away_team?: string | null;
+    }>;
     for (const row of sqliteUpcoming) {
       if (!row?.home_team || !row?.away_team) continue;
       combined.push({

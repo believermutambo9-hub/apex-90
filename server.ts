@@ -296,13 +296,22 @@ async function seedMemoryFromPostgres() {
     logger.warn('Non-fatal PostgreSQL historical seed skipped', extractPgErrorMessage(err));
   } finally {
     const afterStats = getMemoryStats();
-    if (Number(afterStats.totalStoredMatches) < 450000) {
-      logger.memory(
-        'BACKFILL_AUTO',
-        afterStats.totalStoredMatches,
-        'Stored matches below 450,000 worldwide threshold; resuming automatic global all-leagues backfill',
-      );
-      startWorldwideBackfillJob({ scope: 'all', concurrency: 2 });
+    // Do not run the worldwide historical importer inside the web process by default.
+    // Its synchronous CSV parsing and SQLite batch writes can block the Node event loop,
+    // causing Render's HTTP liveness probe to time out and restart the service.
+    // Keep the API/manual backfill controls available; enable startup ingestion only
+    // when an operator explicitly sets ENABLE_WORLDWIDE_BACKFILL=true.
+    if (process.env.ENABLE_WORLDWIDE_BACKFILL === 'true') {
+      if (Number(afterStats.totalStoredMatches) < 450000) {
+        logger.memory(
+          'BACKFILL_AUTO',
+          afterStats.totalStoredMatches,
+          'Explicit startup backfill enabled; resuming automatic global all-leagues backfill',
+        );
+        startWorldwideBackfillJob({ scope: 'all', concurrency: 2 });
+      }
+    } else {
+      logger.info('Automatic worldwide backfill is disabled in the web process; use the controlled backfill endpoint or a dedicated worker.');
     }
   }
 }
@@ -323,7 +332,7 @@ async function startServer() {
   });
 
   const memoryState = ensureMemoryReady();
-  logger.memory('READY', memoryState.mode.toUpperCase(), memoryState.dbPath);
+  logger.memory('READY', memoryState.provider.toUpperCase(), memoryState.dbPath);
 
   // Generous payload parsers for imports, smart match, and general requests
   app.use(
@@ -412,8 +421,16 @@ async function startServer() {
     providers: getFootballFeedStatus(),
   });
 
+  // Render's liveness probe must stay fast and independent of remote database
+  // statistics. The detailed status endpoint remains available at /api/status.
   app.get('/health', (_req: Request, res: Response) => {
-    res.json(buildStatusPayload());
+    res.status(200).json({
+      ok: true,
+      service: APEX90_BRAND.name,
+      status: 'alive',
+      uptimeSeconds: Math.round((Date.now() - bootedAt) / 1000),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/status', (_req: Request, res: Response) => {

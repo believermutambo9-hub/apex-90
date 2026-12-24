@@ -50,12 +50,12 @@ function resolveDbPath() {
     const resolvedConfigured = path.isAbsolute(configured)
       ? configured
       : path.resolve(process.cwd(), configured);
-    if (isWritableDbCandidate(resolvedConfigured)) {
-      return resolvedConfigured;
+    if (!isWritableDbCandidate(resolvedConfigured)) {
+      throw new Error(
+        `Configured FOOTBALL_DB_PATH "${resolvedConfigured}" is not writable; refusing to use ephemeral fallback storage.`,
+      );
     }
-    logger.warn(
-      `Configured FOOTBALL_DB_PATH "${resolvedConfigured}" is not writable; falling back to "${defaultLocalPath}"`,
-    );
+    return resolvedConfigured;
   }
 
   if (isWritableDbCandidate(defaultLocalPath)) {
@@ -223,6 +223,7 @@ class MemoryDatabaseAdapter {
   constructor() {
     this.initialized = false;
     this.mode = 'json';
+    this.storageProvider = 'json';
     this.db = null;
     this.teamDirectory = null;
     this.statsCache = null;
@@ -433,12 +434,17 @@ class MemoryDatabaseAdapter {
   }
 
   createSchemaAndIndexes() {
+    // WAL and connection pragmas apply only to local SQLite files. A direct
+    // Turso connection is server-managed and must not be configured as a local WAL.
+    if (this.storageProvider !== 'turso') {
+      this.db.exec(`
+        PRAGMA busy_timeout = 10000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+      `);
+    }
     this.db.exec(`
-      PRAGMA busy_timeout = 10000;
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA temp_store = MEMORY;
-
       CREATE TABLE IF NOT EXISTS match_history (
         match_id TEXT PRIMARY KEY,
         date TEXT NOT NULL,
@@ -743,43 +749,41 @@ class MemoryDatabaseAdapter {
   }
 
   pruneStaleCorruptFiles() {
-    try {
-      const baseName = path.basename(DB_PATH);
-      const entries = fs.readdirSync(DATA_DIR);
-      for (const name of entries) {
-        if (name.startsWith(`${baseName}.corrupt.`) || name.startsWith(`${baseName}-wal.corrupt.`) || name.startsWith(`${baseName}-shm.corrupt.`)) {
-          try {
-            fs.unlinkSync(path.join(DATA_DIR, name));
-          } catch {
-            // Ignore stale corrupt cleanup failures
-          }
-        }
-      }
-    } catch {
-      // Ignore directory scan failure
-    }
+    // Intentionally retain quarantined SQLite files. They may contain recoverable
+    // historical data and must not be automatically deleted during startup.
   }
 
   quarantineCorruptDbFiles() {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     for (const suffix of ['', '-wal', '-shm', '-journal']) {
       const target = `${DB_PATH}${suffix}`;
+      if (!fs.existsSync(target)) continue;
+
+      let quarantinePath = `${target}.corrupt.${timestamp}`;
+      let sequence = 1;
+      while (fs.existsSync(quarantinePath)) {
+        quarantinePath = `${target}.corrupt.${timestamp}.${sequence}`;
+        sequence += 1;
+      }
+
       try {
-        if (fs.existsSync(target)) {
-          fs.unlinkSync(target);
-        }
-      } catch {
-        // Ignore cleanup errors
+        fs.renameSync(target, quarantinePath);
+        logger.warn('SQLite corrupt file preserved for manual recovery', quarantinePath);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`Could not preserve SQLite file "${target}" before recovery: ${reason}`);
       }
     }
-    this.pruneStaleCorruptFiles();
   }
 
   checkpointAndClose() {
     if (this.mode !== 'sqlite' || !this.db) return;
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Non-fatal during shutdown
+    if (this.storageProvider !== 'turso') {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Non-fatal during shutdown
+      }
     }
     try {
       this.db.close();
@@ -794,22 +798,51 @@ class MemoryDatabaseAdapter {
     if (this.initialized) return;
     ensureDataDir();
     this.pruneStaleCorruptFiles();
-    try {
+    const tursoUrl = String(process.env.TURSO_DATABASE_URL || '').trim();
+    const tursoAuthToken = String(process.env.TURSO_AUTH_TOKEN || '').trim();
+    const tursoConfigured = Boolean(tursoUrl || tursoAuthToken);
+
+    const openDatabase = () => {
+      if (tursoConfigured) {
+        if (!tursoUrl || !tursoAuthToken) {
+          throw new Error('TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must both be configured.');
+        }
+
+        // Use one authoritative remote connection instead of a local embedded
+        // replica. Rolling deploys can briefly run old and new instances together;
+        // independent replica WALs then conflict while syncing to the same database.
+        const LibsqlDatabase = require('libsql');
+        return new LibsqlDatabase(tursoUrl, { authToken: tursoAuthToken });
+      }
+
       const sqlite = require('node:sqlite');
-      if (sqlite?.DatabaseSync) {
-        let candidateDb = new sqlite.DatabaseSync(DB_PATH);
-        try {
-          candidateDb.exec('PRAGMA busy_timeout = 10000;');
-        } catch {
-          // Non-fatal
+      return sqlite?.DatabaseSync ? new sqlite.DatabaseSync(DB_PATH) : null;
+    };
+
+    try {
+      let candidateDb = openDatabase();
+      if (candidateDb) {
+        if (!tursoConfigured) {
+          try {
+            candidateDb.exec('PRAGMA busy_timeout = 10000;');
+          } catch {
+            // Non-fatal
+          }
         }
 
         const runQuickCheck = (dbHandle) => {
           for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
-              const qc = dbHandle.prepare(`PRAGMA quick_check`).get();
-              const checkVal = qc ? String(Object.values(qc)[0] || '').toLowerCase() : '';
-              return { healthy: checkVal === 'ok', busy: false };
+              const qc = tursoConfigured
+                ? dbHandle.prepare('SELECT 1 AS check_value').get()
+                : dbHandle.prepare(`PRAGMA quick_check`).get();
+              const checkVal = tursoConfigured
+                ? String(qc?.check_value ?? '').toLowerCase()
+                : qc ? String(Object.values(qc)[0] || '').toLowerCase() : '';
+              return {
+                healthy: tursoConfigured ? checkVal === '1' : checkVal === 'ok',
+                busy: false,
+              };
             } catch (err) {
               const msg = String(err?.message || '').toLowerCase();
               const isBusy =
@@ -829,6 +862,9 @@ class MemoryDatabaseAdapter {
 
         const checkRes = runQuickCheck(candidateDb);
         if (!checkRes.healthy && !checkRes.busy) {
+          if (tursoConfigured) {
+            throw new Error(`Turso remote connectivity check failed: ${checkRes.error || 'SELECT 1 returned an unexpected result'}`);
+          }
           logger.info(
             'SQLite integrity recovery: rebuilding clean store',
             checkRes.error || DB_PATH,
@@ -839,20 +875,52 @@ class MemoryDatabaseAdapter {
             // Ignore close failure
           }
           this.quarantineCorruptDbFiles();
-          candidateDb = new sqlite.DatabaseSync(DB_PATH);
-          try {
-            candidateDb.exec('PRAGMA busy_timeout = 10000;');
-          } catch {
-            // Non-fatal
+          candidateDb = openDatabase();
+          if (!candidateDb) throw new Error('SQLite-compatible database driver is unavailable.');
+          if (!tursoConfigured) {
+            try {
+              candidateDb.exec('PRAGMA busy_timeout = 10000;');
+            } catch {
+              // Non-fatal
+            }
           }
         }
 
         this.db = candidateDb;
+        this.storageProvider = tursoConfigured ? 'turso' : 'sqlite';
         this.createSchemaAndIndexes();
         this.ensureMatchHistoryColumns();
         this.ensurePredictionLedgerColumns();
         this.ensureLiveMatchesStateColumns();
         this.ensureVerifiedArchiveColumns();
+
+        // Prove that the configured remote database supports real writes and reads.
+        // Each statement is atomic; do not use the legacy synchronous transaction shim.
+        if (tursoConfigured) {
+          this.db.exec(`
+            CREATE TABLE IF NOT EXISTS apex90_storage_probe (
+              probe_id TEXT PRIMARY KEY,
+              probe_value TEXT NOT NULL
+            );
+          `);
+          const probeId = `startup:${process.pid}:${Date.now()}`;
+          const probeValue = 'remote-write-read-ok';
+          try {
+            this.db.prepare(
+              'INSERT INTO apex90_storage_probe (probe_id, probe_value) VALUES (?, ?)',
+            ).run(probeId, probeValue);
+            const probeRow = this.db.prepare(
+              'SELECT probe_value FROM apex90_storage_probe WHERE probe_id = ?',
+            ).get(probeId);
+            if (probeRow?.probe_value !== probeValue) {
+              throw new Error('Turso startup write/read probe returned an unexpected value.');
+            }
+          } finally {
+            this.db.prepare('DELETE FROM apex90_storage_probe WHERE probe_id = ?').run(probeId);
+          }
+          logger.memory('REMOTE_RW_OK', 'TURSO', 'Remote insert, select, and cleanup verified');
+        }
+
         this.mode = 'sqlite';
         this.initialized = true;
         if (!this._shutdownHookRegistered) {
@@ -860,11 +928,21 @@ class MemoryDatabaseAdapter {
           process.once('SIGTERM', () => this.checkpointAndClose());
           process.once('SIGINT', () => this.checkpointAndClose());
         }
-        logger.memory('INIT', 'SQLite', `Tables ready (WAL) at ${DB_PATH}`);
+        logger.memory(
+          'INIT',
+          this.storageProvider.toUpperCase(),
+          tursoConfigured ? 'Tables ready on the authoritative Turso database' : `Tables ready (WAL) at ${DB_PATH}`,
+        );
         return;
       }
     } catch (err) {
-      logger.warn('node:sqlite unavailable, falling back to JSON store', err?.message || err);
+      logger.warn('SQLite initialization failed', err?.message || err);
+      if (tursoConfigured || String(process.env.FOOTBALL_DB_PATH || '').trim()) {
+        throw new Error(
+          `Configured persistent SQLite storage could not be initialized at "${DB_PATH}". Refusing to silently switch storage modes.`,
+          { cause: err },
+        );
+      }
     }
 
     // Load or initialize JSON fallback store
@@ -897,6 +975,7 @@ class MemoryDatabaseAdapter {
         provider_cooldowns: [],
       };
     }
+    this.storageProvider = 'json';
     this.initialized = true;
     logger.memory('INIT', 'JSON-FALLBACK', `Store ready at ${JSON_FALLBACK_PATH}`);
   }
@@ -2065,7 +2144,7 @@ class MemoryDatabaseAdapter {
 const adapter = new MemoryDatabaseAdapter();
 
 /**
- * Returns the single shared SQLite DatabaseSync connection (after ensuring
+ * Returns the single shared synchronous SQLite-compatible connection (after ensuring
  * idempotent schema creation), or null if running in JSON fallback mode.
  */
 export function getDb() {
@@ -2073,12 +2152,52 @@ export function getDb() {
   return adapter.db;
 }
 
+/**
+ * Execute a synchronous unit of work.
+ *
+ * Local SQLite uses a real transaction. The synchronous libsql/Hrana remote
+ * adapter used by this application does not reliably keep the transaction
+ * open across the prepared-statement calls made by our legacy synchronous
+ * services; its rollback path can report "no transaction is active" and mask
+ * the original write error. On Turso, execute the idempotent UPSERT/UPDATE
+ * statements individually (each statement is atomic) instead of wrapping
+ * them in the broken remote transaction shim.
+ */
+export function runInDatabaseTransaction(db, callback) {
+  if (!db || typeof callback !== 'function') {
+    throw new TypeError('A database connection and transaction callback are required.');
+  }
+
+  if (adapter.storageProvider === 'turso') {
+    return callback();
+  }
+
+  if (typeof db.transaction === 'function') {
+    return db.transaction(callback)();
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = callback();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Preserve the original failure.
+    }
+    throw error;
+  }
+}
+
 export function ensureMemoryReady() {
   adapter.init();
   return {
     ready: adapter.initialized,
     mode: adapter.mode,
-    dbPath: adapter.mode === 'sqlite' ? DB_PATH : JSON_FALLBACK_PATH,
+    provider: adapter.storageProvider,
+    dbPath: adapter.storageProvider === 'turso' ? 'Turso remote database' : adapter.mode === 'sqlite' ? DB_PATH : JSON_FALLBACK_PATH,
   };
 }
 
@@ -4074,6 +4193,7 @@ export function getTeamHistoricalMatches(teamName, limit = 25, beforeIso = '') {
     .slice(0, cap);
 }
 
+/** @returns {Array<{match_id?: unknown, date?: unknown, competition?: unknown, home_team?: unknown, away_team?: unknown, raw_summary?: unknown}>} */
 export function getScheduledUpcomingFromMemory({ fromDate = '', limit = 40 } = {}) {
   adapter.init();
   const minDate = fromDate || new Date().toISOString().slice(0, 10);
@@ -4450,8 +4570,7 @@ export function upsertTeamEloBatch(records = [], { replaceAll = false } = {}) {
   const nowIso = new Date().toISOString();
 
   if (adapter.mode === 'sqlite' && adapter.db) {
-    adapter.db.exec('BEGIN');
-    try {
+    runInDatabaseTransaction(adapter.db, () => {
       if (replaceAll) {
         adapter.db.exec('DELETE FROM team_elo_ratings');
       }
@@ -4487,15 +4606,7 @@ export function upsertTeamEloBatch(records = [], { replaceAll = false } = {}) {
           nowIso,
         );
       }
-      adapter.db.exec('COMMIT');
-    } catch (err) {
-      try {
-        adapter.db.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback errors
-      }
-      throw err;
-    }
+    });
     return list.length;
   }
 

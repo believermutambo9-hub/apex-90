@@ -21,6 +21,15 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Validate Turso-compatible synchronous storage driver
+        run: npm run test:storage-driver
+
+      - name: Diagnose SQLite seed without modifying source data
+        run: node scripts/diagnoseSqliteSeed.js
+
+      - name: Check Turso bootstrap scripts
+        run: node --check scripts/migrateSqliteToTurso.js && node --check scripts/bootstrapTurso.js && npm run test:turso-bootstrap
+
       - name: Type-check
         run: npm run lint
 

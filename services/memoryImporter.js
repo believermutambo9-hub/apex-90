@@ -13,6 +13,7 @@ import {
   settlePendingPredictionsForMatch,
   toIsoDate,
   upsertMatchRecord,
+  runInDatabaseTransaction,
 } from './memoryService.js';
 
 const MAX_REPORTED_ERRORS = 25;
@@ -468,8 +469,7 @@ export function ingestMatchRecords(rawRecords, options = {}) {
     const CHUNK_SIZE = 15000;
     for (let offset = 0; offset < validRecords.length; offset += CHUNK_SIZE) {
       const chunk = validRecords.slice(offset, offset + CHUNK_SIZE);
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      runInDatabaseTransaction(db, () => {
         for (const rec of chunk) {
           stmt.run(
             rec.match_id,
@@ -498,15 +498,7 @@ export function ingestMatchRecords(rawRecords, options = {}) {
           );
           imported += 1;
         }
-        db.exec('COMMIT');
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {
-          // Ignore rollback failure
-        }
-        throw err;
-      }
+      });
     }
 
     if (!options.skipAutoSettle) {
