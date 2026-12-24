@@ -7,6 +7,7 @@ RUN npm install --include=dev --no-audit --no-fund
 
 COPY . .
 RUN npm run build
+RUN npm run test:storage-driver
 RUN npm prune --omit=dev
 
 # Node 24 supports the TypeScript modules used by the server at runtime.
