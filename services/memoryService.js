@@ -815,7 +815,10 @@ class MemoryDatabaseAdapter {
         const tmpRoot = path.resolve(os.tmpdir()) + path.sep;
         if (resolvedDbPath.startsWith(tmpRoot)) {
           const staleSuffix = `.stale-${Date.now()}`;
-          for (const candidate of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+          // libSQL stores replica generation metadata in a sibling `-info` file.
+          // The database and metadata must be moved together; leaving either behind
+          // makes the next bootstrap fail with "metadata file exists but db file does not".
+          for (const candidate of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`, `${DB_PATH}-info`]) {
             if (!fs.existsSync(candidate)) continue;
             try {
               fs.renameSync(candidate, `${candidate}${staleSuffix}`);
