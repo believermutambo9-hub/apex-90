@@ -2125,15 +2125,25 @@ export function getDb() {
 }
 
 /**
- * Execute a synchronous unit of work atomically on both local SQLite and the
- * libSQL remote connection. Remote libSQL statements must use the driver's
- * transaction API; separate exec('BEGIN') / exec('COMMIT') calls do not share
- * a transaction context across remote requests.
+ * Execute a synchronous unit of work.
+ *
+ * Local SQLite uses a real transaction. The synchronous libsql/Hrana remote
+ * adapter used by this application does not reliably keep the transaction
+ * open across the prepared-statement calls made by our legacy synchronous
+ * services; its rollback path can report "no transaction is active" and mask
+ * the original write error. On Turso, execute the idempotent UPSERT/UPDATE
+ * statements individually (each statement is atomic) instead of wrapping
+ * them in the broken remote transaction shim.
  */
 export function runInDatabaseTransaction(db, callback) {
   if (!db || typeof callback !== 'function') {
     throw new TypeError('A database connection and transaction callback are required.');
   }
+
+  if (adapter.storageProvider === 'turso') {
+    return callback();
+  }
+
   if (typeof db.transaction === 'function') {
     return db.transaction(callback)();
   }
