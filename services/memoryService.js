@@ -893,6 +893,34 @@ class MemoryDatabaseAdapter {
         this.ensurePredictionLedgerColumns();
         this.ensureLiveMatchesStateColumns();
         this.ensureVerifiedArchiveColumns();
+
+        // Prove that the configured remote database supports real writes and reads.
+        // Each statement is atomic; do not use the legacy synchronous transaction shim.
+        if (tursoConfigured) {
+          this.db.exec(`
+            CREATE TABLE IF NOT EXISTS apex90_storage_probe (
+              probe_id TEXT PRIMARY KEY,
+              probe_value TEXT NOT NULL
+            );
+          `);
+          const probeId = `startup:${process.pid}:${Date.now()}`;
+          const probeValue = 'remote-write-read-ok';
+          try {
+            this.db.prepare(
+              'INSERT INTO apex90_storage_probe (probe_id, probe_value) VALUES (?, ?)',
+            ).run(probeId, probeValue);
+            const probeRow = this.db.prepare(
+              'SELECT probe_value FROM apex90_storage_probe WHERE probe_id = ?',
+            ).get(probeId);
+            if (probeRow?.probe_value !== probeValue) {
+              throw new Error('Turso startup write/read probe returned an unexpected value.');
+            }
+          } finally {
+            this.db.prepare('DELETE FROM apex90_storage_probe WHERE probe_id = ?').run(probeId);
+          }
+          logger.memory('REMOTE_RW_OK', 'TURSO', 'Remote insert, select, and cleanup verified');
+        }
+
         this.mode = 'sqlite';
         this.initialized = true;
         if (!this._shutdownHookRegistered) {
@@ -2169,7 +2197,7 @@ export function ensureMemoryReady() {
     ready: adapter.initialized,
     mode: adapter.mode,
     provider: adapter.storageProvider,
-    dbPath: adapter.mode === 'sqlite' ? DB_PATH : JSON_FALLBACK_PATH,
+    dbPath: adapter.storageProvider === 'turso' ? 'Turso remote database' : adapter.mode === 'sqlite' ? DB_PATH : JSON_FALLBACK_PATH,
   };
 }
 
