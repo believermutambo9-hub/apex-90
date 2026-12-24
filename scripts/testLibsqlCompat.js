@@ -40,6 +40,31 @@ try {
     throw new Error('PRAGMA table_info compatibility check failed.');
   }
 
+  // Exercise the transaction API used by all remote-Turso write batches.
+  db.transaction(() => {
+    db.prepare('INSERT INTO storage_driver_smoke_test (id, value, created_at) VALUES (?, ?, ?)')
+      .run('check-transaction', 'transaction committed', '2026-12-23T00:00:01.000Z');
+  })();
+  const committed = db.prepare('SELECT value FROM storage_driver_smoke_test WHERE id = ?')
+    .get('check-transaction');
+  if (committed?.value !== 'transaction committed') {
+    throw new Error('Driver transaction commit check failed.');
+  }
+
+  try {
+    db.transaction(() => {
+      db.prepare('INSERT INTO storage_driver_smoke_test (id, value, created_at) VALUES (?, ?, ?)')
+        .run('check-rollback', 'must roll back', '2026-12-23T00:00:02.000Z');
+      throw new Error('intentional rollback check');
+    })();
+    throw new Error('Driver transaction rollback check did not throw.');
+  } catch (error) {
+    if (error?.message !== 'intentional rollback check') throw error;
+  }
+  const rolledBack = db.prepare('SELECT id FROM storage_driver_smoke_test WHERE id = ?')
+    .get('check-rollback');
+  if (rolledBack) throw new Error('Driver transaction rollback check failed.');
+
   console.info('[Storage driver] libsql synchronous SQLite compatibility checks passed.');
 } finally {
   db.close();
