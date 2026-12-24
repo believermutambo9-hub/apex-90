@@ -5,6 +5,8 @@ import type {
   ZmwSlipRecord,
   ZmwSlipsResponse,
 } from '../types/chat';
+import { auth } from '../lib/firebase';
+import { authFetch } from '../utils/authFetch';
 
 const ALERTS_STORAGE_KEY = 'apex90_alerts_enabled';
 const POLL_INTERVAL_MS = 90_000;
@@ -193,13 +195,13 @@ export function SettlementAlertToast({
     try {
       const [archiveRes, slipsRes] = await Promise.all([
         fetch('/api/archive/verified?limit=30'),
-        fetch('/api/archive/zmw-slips?limit=20'),
+        auth?.currentUser ? authFetch('/api/archive/zmw-slips?limit=20') : Promise.resolve(null),
       ]);
 
       const archiveRows: VerifiedArchiveRecord[] = archiveRes.ok
         ? ((await archiveRes.json()) as { predictions?: VerifiedArchiveRecord[] }).predictions || []
         : [];
-      const slipRows: ZmwSlipRecord[] = slipsRes.ok
+      const slipRows: ZmwSlipRecord[] = slipsRes && slipsRes.ok
         ? ((await slipsRes.json()) as ZmwSlipsResponse).slips || []
         : [];
 

@@ -15,6 +15,7 @@ import type {
   SettlementSchedulerStatus,
   VerifiedArchiveRecord,
 } from '../types/chat';
+import { authFetch } from '../utils/authFetch';
 import { loadArchiveCache, saveArchiveCache } from '../utils/offlineStorage';
 
 interface VerifiedArchivePanelProps {
@@ -164,7 +165,7 @@ export function VerifiedArchivePanel({ active }: VerifiedArchivePanelProps) {
     setNotice(null);
 
     try {
-      const res = await fetch('/api/archive/settle', {
+      const res = await authFetch('/api/archive/settle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -220,7 +221,7 @@ export function VerifiedArchivePanel({ active }: VerifiedArchivePanelProps) {
 
     try {
       const actualFtScore = (manualScoreById[rowId] || '').trim() || null;
-      const res = await fetch(`/api/archive/settle/${rowId}/manual`, {
+      const res = await authFetch(`/api/archive/settle/${rowId}/manual`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status, actualFtScore }),

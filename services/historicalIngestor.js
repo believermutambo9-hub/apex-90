@@ -963,6 +963,16 @@ function clampPacingMs(ms) {
 }
 
 async function fetchJsonChecked(url, headers = {}, providerKey = 'api-football', timeoutMs = 10000) {
+  let hostKey = '';
+  try {
+    hostKey = new URL(url).hostname || '';
+  } catch {
+    hostKey = '';
+  }
+  if (hostKey === 'api.football-data.org') {
+    const { paceProviderCall } = await import('./providerPacer.js');
+    await paceProviderCall('fapi:api.football-data.org', 6200);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -976,9 +986,24 @@ async function fetchJsonChecked(url, headers = {}, providerKey = 'api-football',
     }
 
     if (res.status === 429 || res.status === 432 || res.status === 403 || res.status === 401) {
+      let cooldownMs = null;
+      if (res.status === 429) {
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const bodyWaitMatch = bodyText.match(/wait\s+(\d+)\s*seconds?/i);
+        const waitSec =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : bodyWaitMatch
+              ? Number(bodyWaitMatch[1])
+              : null;
+        if (waitSec && Number.isFinite(waitSec)) {
+          cooldownMs = Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000));
+        }
+      }
       recordProviderCooldown(providerKey, {
         httpStatus: res.status,
         reason: `HTTP ${res.status}: ${bodyText.slice(0, 140)}`,
+        cooldownMs,
       });
       const err = new Error(`Provider "${providerKey}" rate/quota blocked (HTTP ${res.status})`);
       err.httpStatus = res.status;
@@ -1219,12 +1244,12 @@ export async function backfillLeaguesFromApis({
       } catch (err) {
         skippedReason = err instanceof Error ? err.message : 'api-football fetch failed';
       }
-    } else if (fdKey && league.footballDataCode && !isProviderCoolingDown('football-data')) {
+    } else if (fdKey && league.footballDataCode && !isProviderCoolingDown('football-data.org')) {
       providerUsed = 'football-data.org';
       const url = `https://api.football-data.org/v4/competitions/${encodeURIComponent(league.footballDataCode)}/matches?status=FINISHED&season=${encodeURIComponent(String(providerSeason))}`;
       try {
         if (apiRequestsMade > 0) await sleep(pacingMs);
-        const data = await fetchJsonChecked(url, { 'X-Auth-Token': fdKey }, 'football-data');
+        const data = await fetchJsonChecked(url, { 'X-Auth-Token': fdKey }, 'football-data.org');
         apiRequestsMade += 1;
 
         const matches = (Array.isArray(data?.matches) ? data.matches : [])
@@ -1300,7 +1325,7 @@ export async function backfillLeaguesFromApis({
         skippedReason = err instanceof Error ? err.message : 'football-data.org fetch failed';
       }
     } else {
-      skippedReason = isProviderCoolingDown('api-football') || isProviderCoolingDown('football-data')
+      skippedReason = isProviderCoolingDown('api-football') || isProviderCoolingDown('football-data.org')
         ? 'Provider cooldown active — skipped to preserve quota'
         : `No configured provider supports ${league.leagueKey}`;
     }

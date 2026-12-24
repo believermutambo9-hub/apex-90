@@ -319,19 +319,86 @@ export interface CatalogBreakdownEntry {
   reason?: string;
 }
 
+export interface TeamPropMarketLine {
+  fixture_id: string;
+  market_key: string;
+  line_value: number | null;
+  over_odds: number | null;
+  under_odds: number | null;
+  is_locked: boolean;
+  provider_source: string;
+  fetched_at_cat: string;
+  provenance: string;
+}
+
+export interface TeamPropMarketEntry {
+  market_key: string;
+  market_group: 'TEAMS_PROPS';
+  name: string;
+  shortName: string;
+  side: 'HOME' | 'AWAY' | '1ST_HALF_HOME' | '1ST_HALF_AWAY';
+  half_scope: 'FT' | 'H1';
+  metric: string;
+  line_type: 'OVER_UNDER' | 'ASSIST_COUNT';
+  configured_lines: number[] | null;
+  baseline_field: string;
+  baseline_value: number | null;
+  is_locked: boolean;
+  slip_eligibility: 'ELIGIBLE' | 'PASS / LOCKED';
+  provider_source: string;
+  fetched_at_cat: string | null;
+  provenance: string;
+  lines: TeamPropMarketLine[];
+}
+
+export interface TeamsMarketsResponse {
+  ok: boolean;
+  fixture_id: string;
+  market_group: 'TEAMS_PROPS';
+  market_key_filter: string | null;
+  total_catalog_markets: number;
+  returned_markets: number;
+  eligible_count: number;
+  locked_count: number;
+  fixture: {
+    homeTeam: string;
+    awayTeam: string;
+    homeCrestUrl: string | null;
+    awayCrestUrl: string | null;
+    competition: string | null;
+    kickoffCat: string | null;
+    status: string | null;
+  } | null;
+  data_source: string;
+  fetched_at_cat: string;
+  team_prop_baselines?: Record<string, unknown>;
+  markets: TeamPropMarketEntry[];
+}
+
 export interface PredictionCardData {
+  fixtureId?: string | null;
   competition: string;
   kickoff: string;
   riskLevel: 'Low' | 'Medium' | 'High';
+  dataSource?: string | null;
+  fetchedAt?: string | null;
   homeTeam: {
     name: string;
     short: string;
+    teamId?: string | number | null;
+    crestUrl?: string | null;
+    crestSource?: string;
+    crestVerified?: boolean;
     form: FormResult[];
     performanceHistory?: MatchPerformancePoint[];
   };
   awayTeam: {
     name: string;
     short: string;
+    teamId?: string | number | null;
+    crestUrl?: string | null;
+    crestSource?: string;
+    crestVerified?: boolean;
     form: FormResult[];
     performanceHistory?: MatchPerformancePoint[];
   };
@@ -683,19 +750,37 @@ export interface LeagueStandingsResponse {
 
 export interface FixtureItem {
   id?: string | number;
+  fixture_id?: string;
   competition: string;
   utcDate: string;
+  kickoffCat?: string | null;
   status: string;
   elapsed?: number | null;
+  venue?: string | null;
+  homeTeamId?: string | number | null;
   homeTeam: string;
+  homeCrestUrl?: string | null;
+  homeCrestSource?: string;
+  homeCrestVerified?: boolean;
+  awayTeamId?: string | number | null;
   awayTeam: string;
+  awayCrestUrl?: string | null;
+  awayCrestSource?: string;
+  awayCrestVerified?: boolean;
+  crest_url?: { home: string | null; away: string | null };
   score: string | null;
   provider: string;
+  data_source?: string;
+  fetched_at?: string;
 }
 
 export interface FixturesResponse {
   ok: boolean;
+  status?: 'OK' | 'NO_DATA' | 'UNVERIFIED';
   source: string;
+  data_source?: string;
+  fetched_at?: string;
+  stale?: boolean;
   date: string;
   league: string;
   cached: boolean;
@@ -1003,6 +1088,8 @@ export interface LiveMatchSnapshot {
   country: string;
   homeTeam: string;
   awayTeam: string;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
   status: string;
   isLive: boolean;
   isFinished: boolean;
@@ -1614,6 +1701,14 @@ export interface Stage3ConflictEntry {
 export interface Stage4VerificationRecord {
   fixture_id: string;
   kickoff_cat: string;
+  homeTeam?: string;
+  awayTeam?: string;
+  homeTeamId?: string | number | null;
+  awayTeamId?: string | number | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  data_source?: string | null;
+  fetched_at?: string | null;
   stage1_historical: {
     home_last_5: string[];
     away_last_5: string[];

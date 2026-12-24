@@ -14,6 +14,7 @@
  * - Standings, form & H2H: 6 hours
  */
 
+import { execFile } from 'node:child_process';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { CACHE_TTLS, InMemoryTTLCache } from './cacheStore.js';
 import { logger } from './logger.js';
@@ -31,7 +32,10 @@ import {
   resolveCanonicalTeamDisplayName,
   setProviderLookupCache,
   teamsMatch,
+  upsertFixturesSnapshot,
+  upsertTeamCrest,
 } from './memoryService.js';
+import { resolveAndNormalizeTeamCrest } from './crestResolver.js';
 import { paceProviderCall } from './providerPacer.js';
 import {
   getVerifiedArticle,
@@ -44,6 +48,113 @@ import {
   formatZambiaDate,
   formatZambiaDateTimeCAT,
 } from './zambiaTime.js';
+
+function buildFixtureWithProvenance({
+  rawId,
+  provider,
+  competition,
+  utcDate,
+  status,
+  matchday = null,
+  elapsed = null,
+  venue = null,
+  homeTeamId = null,
+  homeTeamName,
+  homeApiCrestUrl = null,
+  awayTeamId = null,
+  awayTeamName,
+  awayApiCrestUrl = null,
+  score = null,
+  fetchedAt = new Date().toISOString(),
+  slug = null,
+}) {
+  const providerPrefix = provider.includes('football-data')
+    ? 'fd'
+    : provider.includes('api-football')
+      ? 'af'
+      : provider.includes('espn')
+        ? 'espn'
+        : 'fx';
+  const fixtureId = rawId !== null && rawId !== undefined && String(rawId).trim()
+    ? `${providerPrefix}_${String(rawId).trim()}`
+    : `${providerPrefix}_${String(homeTeamName || '').toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${String(awayTeamName || '').toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${String(utcDate || '').slice(0, 10)}`;
+
+  const homeCrest = resolveAndNormalizeTeamCrest({
+    teamId: homeTeamId,
+    apiCrestUrl: homeApiCrestUrl,
+    provider,
+  });
+  const awayCrest = resolveAndNormalizeTeamCrest({
+    teamId: awayTeamId,
+    apiCrestUrl: awayApiCrestUrl,
+    provider,
+  });
+
+  if (homeCrest.teamId) {
+    upsertTeamCrest({
+      teamId: `${providerPrefix}_${homeCrest.teamId}`,
+      teamName: homeTeamName,
+      crestUrl: homeCrest.url,
+      crestSource: homeCrest.source,
+      verified: homeCrest.verified,
+      dataSource: provider,
+      fetchedAt,
+    });
+  }
+  if (awayCrest.teamId) {
+    upsertTeamCrest({
+      teamId: `${providerPrefix}_${awayCrest.teamId}`,
+      teamName: awayTeamName,
+      crestUrl: awayCrest.url,
+      crestSource: awayCrest.source,
+      verified: awayCrest.verified,
+      dataSource: provider,
+      fetchedAt,
+    });
+  }
+
+  let kickoffCat = null;
+  if (utcDate) {
+    try {
+      kickoffCat = formatZambiaDateTimeCAT(utcDate);
+    } catch {
+      kickoffCat = null;
+    }
+  }
+
+  return {
+    id: rawId,
+    fixture_id: fixtureId,
+    competition: competition || 'Football',
+    ...(slug ? { slug } : {}),
+    utcDate: utcDate || '',
+    kickoffCat,
+    status: status || 'UNVERIFIED',
+    matchday,
+    elapsed,
+    venue: venue || null,
+    homeTeamId: homeCrest.teamId,
+    homeTeam: homeTeamName,
+    homeCrestUrl: homeCrest.url,
+    homeCrestSource: homeCrest.source,
+    homeCrestVerified: homeCrest.verified,
+    awayTeamId: awayCrest.teamId,
+    awayTeam: awayTeamName,
+    awayCrestUrl: awayCrest.url,
+    awayCrestSource: awayCrest.source,
+    awayCrestVerified: awayCrest.verified,
+    crest_url: {
+      home: homeCrest.url,
+      away: awayCrest.url,
+    },
+    score,
+    provider,
+    data_source: provider,
+    dataSource: provider,
+    fetched_at: fetchedAt,
+    fetchedAt,
+  };
+}
 
 const API_TIMEOUT_MS = 8000;
 
@@ -237,6 +348,37 @@ function getCurrentFootballSeasonYear() {
   return month >= 7 ? year : year - 1;
 }
 
+function fetchEspnViaCurl(url, timeoutMs = API_TIMEOUT_MS) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return Promise.reject(new Error('Invalid ESPN URL'));
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'site.api.espn.com') {
+    return Promise.reject(new Error('Disallowed host for curl fallback'));
+  }
+  const maxTimeSec = Math.max(3, Math.min(15, Math.ceil(timeoutMs / 1000)));
+  return new Promise((resolve, reject) => {
+    execFile(
+      'curl',
+      ['-sS', '--fail', '--max-time', String(maxTimeSec), '--', parsed.toString()],
+      { maxBuffer: 8 * 1024 * 1024, timeout: (maxTimeSec + 2) * 1000 },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout));
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      },
+    );
+  });
+}
+
 async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = API_TIMEOUT_MS) {
   let hostKey = 'external';
   try {
@@ -244,7 +386,8 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = API_TIMEOUT_M
   } catch {
     hostKey = 'external';
   }
-  await paceProviderCall(`fapi:${hostKey}`, 180);
+  const paceMs = hostKey === 'api.football-data.org' ? 6200 : 180;
+  await paceProviderCall(`fapi:${hostKey}`, paceMs);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -252,8 +395,29 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = API_TIMEOUT_M
     const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
+      // Akamai WAF on ESPN occasionally rejects Node's TLS fingerprint with 403 HTML
+      if (res.status === 403 && hostKey === 'site.api.espn.com') {
+        try {
+          return await fetchEspnViaCurl(url, timeoutMs);
+        } catch {
+          // Fall through to original HTTP 403 error if curl fallback also fails
+        }
+      }
       const err = new Error(`HTTP ${res.status}: ${body.slice(0, 160)}`);
       err.httpStatus = res.status;
+      if (res.status === 429) {
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const bodyWaitMatch = body.match(/wait\s+(\d+)\s*seconds?/i);
+        const waitSec =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : bodyWaitMatch
+              ? Number(bodyWaitMatch[1])
+              : null;
+        if (waitSec && Number.isFinite(waitSec)) {
+          err.retryAfterMs = Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000));
+        }
+      }
       throw err;
     }
     return await res.json();
@@ -291,20 +455,34 @@ async function fetchFootballDataMatches({ date, league, team }) {
     );
   }
 
-  return matches.slice(0, 25).map((m) => ({
-    id: m.id,
-    competition: m.competition?.name || code || 'Football',
-    utcDate: m.utcDate,
-    status: m.status,
-    matchday: m.matchday ?? null,
-    homeTeam: m.homeTeam?.shortName || m.homeTeam?.name || 'Home',
-    awayTeam: m.awayTeam?.shortName || m.awayTeam?.name || 'Away',
-    score:
-      m.score?.fullTime?.home !== null && m.score?.fullTime?.home !== undefined
-        ? `${m.score.fullTime.home} - ${m.score.fullTime.away}`
-        : null,
-    provider: 'football-data.org',
-  }));
+  const fetchedAt = new Date().toISOString();
+  const mapped = matches
+    .slice(0, 25)
+    .filter((m) => (m.homeTeam?.shortName || m.homeTeam?.name) && (m.awayTeam?.shortName || m.awayTeam?.name))
+    .map((m) =>
+      buildFixtureWithProvenance({
+        rawId: m.id,
+        provider: 'football-data.org',
+        competition: m.competition?.name || code || 'Football',
+        utcDate: m.utcDate,
+        status: m.status,
+        matchday: m.matchday ?? null,
+        venue: m.venue || null,
+        homeTeamId: m.homeTeam?.id ?? null,
+        homeTeamName: m.homeTeam?.shortName || m.homeTeam?.name,
+        homeApiCrestUrl: m.homeTeam?.crest || null,
+        awayTeamId: m.awayTeam?.id ?? null,
+        awayTeamName: m.awayTeam?.shortName || m.awayTeam?.name,
+        awayApiCrestUrl: m.awayTeam?.crest || null,
+        score:
+          m.score?.fullTime?.home !== null && m.score?.fullTime?.home !== undefined
+            ? `${m.score.fullTime.home} - ${m.score.fullTime.away}`
+            : null,
+        fetchedAt,
+      }),
+    );
+  upsertFixturesSnapshot(mapped);
+  return mapped;
 }
 
 function extractFootballDataCompletedRecords(finishedMatches = [], fallbackComp = 'Global Football') {
@@ -404,14 +582,24 @@ async function fetchFootballDataTeamMatchesAndStandings({
       timeoutMs,
     );
     table = standingsData?.standings?.[0]?.table || [];
-  } else {
-    // Fallback discovery across supported top football-data.org competitions when fixture is outside +-1d window
-    for (const candidateCode of DEFAULT_FOOTBALL_DATA_DISCOVERY_CODES.slice(0, 6)) {
+  } else if (!isProviderCoolingDown('football-data.org')) {
+    // Fallback discovery across top football-data.org competitions (bounded to avoid 6.2s pacing stalls)
+    for (const candidateCode of DEFAULT_FOOTBALL_DATA_DISCOVERY_CODES.slice(0, 2)) {
+      if (isProviderCoolingDown('football-data.org')) break;
       const candidateStandings = await fetchJsonWithTimeout(
         buildFootballDataUrl(`/v4/competitions/${encodeURIComponent(candidateCode)}/standings`),
         { 'X-Auth-Token': apiKey },
         Math.min(timeoutMs, 3500),
-      ).catch(() => null);
+      ).catch((err) => {
+        if (err?.httpStatus === 429) {
+          recordProviderCooldown('football-data.org', {
+            httpStatus: 429,
+            reason: err?.message || 'HTTP 429 rate limit',
+            cooldownMs: err?.retryAfterMs ?? null,
+          });
+        }
+        return null;
+      });
       const candidateTable = candidateStandings?.standings?.[0]?.table || [];
       if (!candidateTable.length) continue;
       const hasHome = candidateTable.some(
@@ -618,7 +806,7 @@ export async function getLeagueStandings({
       // 1. Try Football-Data.org
       const fdCode = resolveFootballDataCode(cleanLeague);
       const fdKey = process.env.FOOTBALL_DATA_API_KEY?.trim();
-      if (fdKey && fdCode) {
+      if (fdKey && fdCode && !isProviderCoolingDown('football-data.org')) {
         try {
           const data = await fetchJsonWithTimeout(
             `https://api.football-data.org/v4/competitions/${encodeURIComponent(fdCode)}/standings`,
@@ -626,6 +814,7 @@ export async function getLeagueStandings({
           );
           const table = data?.standings?.[0]?.table || [];
           if (table.length > 0) {
+            clearProviderCooldown('football-data.org');
             const rows = table.slice(0, 10).map((r) => {
               const teamName = r.team?.shortName || r.team?.name || 'Team';
               return {
@@ -657,7 +846,14 @@ export async function getLeagueStandings({
               limitations: [],
             };
           }
-        } catch {
+        } catch (err) {
+          if (err?.httpStatus === 429) {
+            recordProviderCooldown('football-data.org', {
+              httpStatus: 429,
+              reason: err?.message || 'HTTP 429 rate limit',
+              cooldownMs: err?.retryAfterMs ?? null,
+            });
+          }
           // Fall through cleanly to API-Football or web search
         }
       }
@@ -665,13 +861,19 @@ export async function getLeagueStandings({
       // 2. Try API-Football
       const afLeagueId = resolveApiFootballLeagueId(cleanLeague);
       const afKey = process.env.API_FOOTBALL_KEY?.trim();
-      if (afKey && afLeagueId) {
+      if (afKey && afLeagueId && !isProviderCoolingDown('api-football')) {
         try {
           const season = getCurrentFootballSeasonYear();
           const data = await fetchJsonWithTimeout(
             `https://v3.football.api-sports.io/standings?league=${afLeagueId}&season=${season}`,
             { 'x-apisports-key': afKey },
           );
+          if (data?.errors && Object.keys(data.errors).length > 0 && /suspend|limit|quota/i.test(JSON.stringify(data.errors))) {
+            recordProviderCooldown('api-football', {
+              httpStatus: 403,
+              reason: JSON.stringify(data.errors).slice(0, 140),
+            });
+          }
           const leagueObj = data?.response?.[0]?.league;
           const table = leagueObj?.standings?.[0] || [];
           if (table.length > 0) {
@@ -1088,20 +1290,34 @@ async function fetchApiFootballFixtures({ date, league, team }) {
     );
   }
 
-  return list.slice(0, 25).map((f) => ({
-    id: f.fixture?.id,
-    competition: `${f.league?.country ? `${f.league.country} · ` : ''}${f.league?.name || 'Football'}`,
-    utcDate: f.fixture?.date,
-    status: f.fixture?.status?.short || f.fixture?.status?.long || 'SCHEDULED',
-    elapsed: f.fixture?.status?.elapsed ?? null,
-    homeTeam: f.teams?.home?.name || 'Home',
-    awayTeam: f.teams?.away?.name || 'Away',
-    score:
-      f.goals?.home !== null && f.goals?.home !== undefined
-        ? `${f.goals.home} - ${f.goals.away}`
-        : null,
-    provider: 'api-football',
-  }));
+  const fetchedAt = new Date().toISOString();
+  const mapped = list
+    .slice(0, 25)
+    .filter((f) => f.teams?.home?.name && f.teams?.away?.name)
+    .map((f) =>
+      buildFixtureWithProvenance({
+        rawId: f.fixture?.id,
+        provider: 'api-football',
+        competition: `${f.league?.country ? `${f.league.country} · ` : ''}${f.league?.name || 'Football'}`,
+        utcDate: f.fixture?.date,
+        status: f.fixture?.status?.short || f.fixture?.status?.long || 'SCHEDULED',
+        elapsed: f.fixture?.status?.elapsed ?? null,
+        venue: f.fixture?.venue?.name || null,
+        homeTeamId: f.teams?.home?.id ?? null,
+        homeTeamName: f.teams.home.name,
+        homeApiCrestUrl: f.teams?.home?.logo || null,
+        awayTeamId: f.teams?.away?.id ?? null,
+        awayTeamName: f.teams.away.name,
+        awayApiCrestUrl: f.teams?.away?.logo || null,
+        score:
+          f.goals?.home !== null && f.goals?.home !== undefined
+            ? `${f.goals.home} - ${f.goals.away}`
+            : null,
+        fetchedAt,
+      }),
+    );
+  upsertFixturesSnapshot(mapped);
+  return mapped;
 }
 
 function extractApiFootballCompletedRecords(fixtures = [], fallbackComp = 'Global Football') {
@@ -2299,28 +2515,41 @@ async function fetchEspnFixtures({ date, league, team }) {
         6000,
       ).catch(() => null);
       const compName = data?.leagues?.[0]?.name || slug;
-      return (data?.events || []).map((ev) => {
-        const comp = ev?.competitions?.[0];
-        const competitors = comp?.competitors || [];
-        const h = competitors.find((c) => c?.homeAway === 'home') || competitors[0];
-        const a = competitors.find((c) => c?.homeAway === 'away') || competitors[1];
-        const state = comp?.status?.type?.state;
-        const completed = Boolean(comp?.status?.type?.completed);
-        return {
-          id: ev?.id,
-          competition: compName,
-          utcDate: ev?.date || '',
-          status: state === 'in' ? 'LIVE' : completed ? 'FINISHED' : 'SCHEDULED',
-          elapsed: comp?.status?.clock ?? null,
-          homeTeam: h?.team?.displayName || 'Home',
-          awayTeam: a?.team?.displayName || 'Away',
-          score:
-            (state === 'in' || completed) && h?.score !== undefined && a?.score !== undefined
-              ? `${h.score} - ${a.score}`
-              : null,
-          provider: 'espn-soccer-api',
-        };
-      });
+      const fetchedAt = new Date().toISOString();
+      return (data?.events || [])
+        .map((ev) => {
+          const comp = ev?.competitions?.[0];
+          const competitors = comp?.competitors || [];
+          const h = competitors.find((c) => c?.homeAway === 'home') || competitors[0];
+          const a = competitors.find((c) => c?.homeAway === 'away') || competitors[1];
+          const hName = h?.team?.displayName || h?.team?.name || '';
+          const aName = a?.team?.displayName || a?.team?.name || '';
+          if (!hName || !aName) return null;
+          const state = comp?.status?.type?.state;
+          const completed = Boolean(comp?.status?.type?.completed);
+          return buildFixtureWithProvenance({
+            rawId: ev?.id,
+            provider: 'espn-soccer-api',
+            competition: compName,
+            slug,
+            utcDate: ev?.date || '',
+            status: state === 'in' ? 'LIVE' : completed ? 'FINISHED' : 'SCHEDULED',
+            elapsed: comp?.status?.clock ?? null,
+            venue: comp?.venue?.fullName || null,
+            homeTeamId: h?.team?.id ?? null,
+            homeTeamName: hName,
+            homeApiCrestUrl: h?.team?.logo || null,
+            awayTeamId: a?.team?.id ?? null,
+            awayTeamName: aName,
+            awayApiCrestUrl: a?.team?.logo || null,
+            score:
+              (state === 'in' || completed) && h?.score !== undefined && a?.score !== undefined
+                ? `${h.score} - ${a.score}`
+                : null,
+            fetchedAt,
+          });
+        })
+        .filter(Boolean);
     }),
   );
 
@@ -2335,7 +2564,9 @@ async function fetchEspnFixtures({ date, league, team }) {
         f.homeTeam.toLowerCase().includes(needle) || f.awayTeam.toLowerCase().includes(needle),
     );
   }
-  return flat.slice(0, 25);
+  const sliced = flat.slice(0, 25);
+  upsertFixturesSnapshot(sliced);
+  return sliced;
 }
 
 /**
@@ -2372,38 +2603,50 @@ export async function fetchEspnUpcomingFixturesGlobal({
             4000,
           );
           const compName = data?.leagues?.[0]?.name || slug;
-          return (data?.events || []).map((ev) => {
-            const comp = ev?.competitions?.[0];
-            const competitors = comp?.competitors || [];
-            const h = competitors.find((c) => c?.homeAway === 'home') || competitors[0];
-            const a = competitors.find((c) => c?.homeAway === 'away') || competitors[1];
-            const state = comp?.status?.type?.state;
-            const completed = Boolean(comp?.status?.type?.completed);
-            const statusName = String(comp?.status?.type?.name || '').toUpperCase();
-            const status =
-              statusName.includes('POSTPONED') || statusName.includes('CANCELED')
-                ? 'POSTPONED'
-                : state === 'in'
-                  ? 'LIVE'
-                  : completed
-                    ? 'FINISHED'
-                    : 'SCHEDULED';
-            return {
-              id: ev?.id,
-              competition: compName,
-              slug,
-              utcDate: ev?.date || '',
-              status,
-              elapsed: comp?.status?.clock ?? null,
-              homeTeam: h?.team?.displayName || h?.team?.name || '',
-              awayTeam: a?.team?.displayName || a?.team?.name || '',
-              score:
-                (state === 'in' || completed) && h?.score !== undefined && a?.score !== undefined
-                  ? `${h.score} - ${a.score}`
-                  : null,
-              provider: 'espn-soccer-api',
-            };
-          });
+          const fetchedAt = new Date().toISOString();
+          return (data?.events || [])
+            .map((ev) => {
+              const comp = ev?.competitions?.[0];
+              const competitors = comp?.competitors || [];
+              const h = competitors.find((c) => c?.homeAway === 'home') || competitors[0];
+              const a = competitors.find((c) => c?.homeAway === 'away') || competitors[1];
+              const hName = h?.team?.displayName || h?.team?.name || '';
+              const aName = a?.team?.displayName || a?.team?.name || '';
+              if (!hName || !aName) return null;
+              const state = comp?.status?.type?.state;
+              const completed = Boolean(comp?.status?.type?.completed);
+              const statusName = String(comp?.status?.type?.name || '').toUpperCase();
+              const status =
+                statusName.includes('POSTPONED') || statusName.includes('CANCELED')
+                  ? 'POSTPONED'
+                  : state === 'in'
+                    ? 'LIVE'
+                    : completed
+                      ? 'FINISHED'
+                      : 'SCHEDULED';
+              return buildFixtureWithProvenance({
+                rawId: ev?.id,
+                provider: 'espn-soccer-api',
+                competition: compName,
+                slug,
+                utcDate: ev?.date || '',
+                status,
+                elapsed: comp?.status?.clock ?? null,
+                venue: comp?.venue?.fullName || null,
+                homeTeamId: h?.team?.id ?? null,
+                homeTeamName: hName,
+                homeApiCrestUrl: h?.team?.logo || null,
+                awayTeamId: a?.team?.id ?? null,
+                awayTeamName: aName,
+                awayApiCrestUrl: a?.team?.logo || null,
+                score:
+                  (state === 'in' || completed) && h?.score !== undefined && a?.score !== undefined
+                    ? `${h.score} - ${a.score}`
+                    : null,
+                fetchedAt,
+              });
+            })
+            .filter(Boolean);
         }),
       );
 
@@ -2415,6 +2658,7 @@ export async function fetchEspnUpcomingFixturesGlobal({
           }
         }
       }
+      if (flat.length > 0) upsertFixturesSnapshot(flat);
       return flat;
     },
     { bypassCache },
@@ -2451,7 +2695,7 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
       const apiErrors = [];
 
       // Try API-Football first for global/lower divisions or live scores, then Football-Data.org
-      if (process.env.API_FOOTBALL_KEY?.trim()) {
+      if (process.env.API_FOOTBALL_KEY?.trim() && !isProviderCoolingDown('api-football')) {
         try {
           const matches = await fetchApiFootballFixtures({
             date: cleanDate,
@@ -2476,11 +2720,19 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
             return buildStructuredFixturesOutput(matches, 'api-football', cleanDate, cleanLeague);
           }
         } catch (err) {
-          apiErrors.push(`api-football: ${err?.message}`);
+          const msg = err?.message || '';
+          if (err?.httpStatus === 403 || err?.httpStatus === 429 || /suspend|limit|quota/i.test(msg)) {
+            recordProviderCooldown('api-football', {
+              httpStatus: err?.httpStatus || 403,
+              reason: msg,
+              cooldownMs: err?.retryAfterMs ?? null,
+            });
+          }
+          apiErrors.push(`api-football: ${msg}`);
         }
       }
 
-      if (process.env.FOOTBALL_DATA_API_KEY?.trim()) {
+      if (process.env.FOOTBALL_DATA_API_KEY?.trim() && !isProviderCoolingDown('football-data.org')) {
         try {
           const matches = await fetchFootballDataMatches({
             date: cleanDate,
@@ -2488,6 +2740,7 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
             team: cleanTeam,
           });
           if (matches && matches.length > 0) {
+            clearProviderCooldown('football-data.org');
             ingestHistoricalMatches(
               matches.map((m) => {
                 const parts = String(m.score || '').split(/[-–:]/).map((s) => Number.parseInt(s.trim(), 10));
@@ -2505,6 +2758,13 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
             return buildStructuredFixturesOutput(matches, 'football-data.org', cleanDate, cleanLeague);
           }
         } catch (err) {
+          if (err?.httpStatus === 429) {
+            recordProviderCooldown('football-data.org', {
+              httpStatus: 429,
+              reason: err?.message || 'HTTP 429 rate limit',
+              cooldownMs: err?.retryAfterMs ?? null,
+            });
+          }
           apiErrors.push(`football-data.org: ${err?.message}`);
         }
       }
@@ -2552,9 +2812,14 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
         bypassCache,
       });
 
+      const fetchedAt = new Date().toISOString();
       return {
         ok: webFallback.ok,
+        status: apiErrors.length > 0 ? 'UNVERIFIED' : 'NO_DATA',
         source: `web_fallback (${webFallback.provider})`,
+        data_source: `web_fallback (${webFallback.provider})`,
+        fetched_at: fetchedAt,
+        stale: true,
         date: cleanDate,
         league: cleanLeague || 'Global',
         team: cleanTeam || null,
@@ -2564,7 +2829,7 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
         limitations:
           apiErrors.length > 0
             ? apiErrors
-            : ['Structured football API keys not configured; used live web search fallback.'],
+            : ['Structured football API returned no verified fixtures; explicit NO_DATA status returned (zero fallback demo data).'],
       };
     },
     { bypassCache },
@@ -2574,6 +2839,7 @@ export async function getFixturesAndLiveScores({ date, league, team, bypassCache
 }
 
 function buildStructuredFixturesOutput(fixtures, provider, date, league) {
+  const fetchedAt = fixtures[0]?.fetched_at || fixtures[0]?.fetchedAt || new Date().toISOString();
   const lines = fixtures.map(
     (f, i) =>
       `${i + 1}. [${f.competition}] ${f.homeTeam} vs ${f.awayTeam} | Kickoff: ${f.utcDate} | Status: ${f.status}${f.score ? ` | Score: ${f.score}` : ''}`,
@@ -2588,7 +2854,11 @@ function buildStructuredFixturesOutput(fixtures, provider, date, league) {
 
   return {
     ok: true,
+    status: fixtures.length > 0 ? 'OK' : 'NO_DATA',
     source: provider,
+    data_source: provider,
+    fetched_at: fetchedAt,
+    stale: false,
     date,
     league: league || 'Global',
     fixtures,
@@ -3386,6 +3656,7 @@ export async function fetchStrictFootballApiMatchContext({
         recordProviderCooldown(name, {
           httpStatus: inferredStatus,
           reason: rawMsg,
+          cooldownMs: err?.retryAfterMs ?? null,
         });
       }
 
@@ -3590,6 +3861,10 @@ export async function checkFootballApiHealth({ probe = true, timeoutMs = 4500 } 
   if (hasAfRaw) {
     if (!afToken.valid) {
       probeDetails.push(`api-football: ${afToken.reason}`);
+    } else if (isProviderCoolingDown('api-football')) {
+      const cdInfo = getProviderCooldownInfo('api-football');
+      const remSec = Math.max(1, Math.ceil((cdInfo?.remainingMs || 0) / 1000));
+      probeDetails.push(`api-football cooling down (${remSec}s, skipping to secondary feeds)`);
     } else {
       try {
         const statusJson = await fetchJsonWithTimeout(
@@ -3600,10 +3875,15 @@ export async function checkFootballApiHealth({ probe = true, timeoutMs = 4500 } 
         if (statusJson?.errors && Object.keys(statusJson.errors).length > 0) {
           const errStr = JSON.stringify(statusJson.errors).slice(0, 120);
           if (/suspend/i.test(errStr)) {
-            logger.info('Health check notice: API-Football account suspended; checking secondary Football feeds');
+            recordProviderCooldown('api-football', {
+              httpStatus: 403,
+              reason: errStr,
+            });
+            logger.info('Health check notice: API-Football account suspended; cooling down & checking secondary Football feeds');
           }
           probeDetails.push(`api-football: ${errStr}`);
         } else {
+          clearProviderCooldown('api-football');
           anyOk = true;
           activeProvider = 'api-football';
           const reqs = statusJson?.response?.requests;
@@ -3622,6 +3902,10 @@ export async function checkFootballApiHealth({ probe = true, timeoutMs = 4500 } 
   if (hasFdRaw) {
     if (!fdToken.valid) {
       probeDetails.push(`football-data.org: ${fdToken.reason}`);
+    } else if (isProviderCoolingDown('football-data.org')) {
+      const cdInfo = getProviderCooldownInfo('football-data.org');
+      const remSec = Math.max(1, Math.ceil((cdInfo?.remainingMs || 0) / 1000));
+      probeDetails.push(`football-data.org cooling down (${remSec}s, failing over to espn-soccer-api)`);
     } else {
       try {
         const compJson = await fetchJsonWithTimeout(
@@ -3630,6 +3914,7 @@ export async function checkFootballApiHealth({ probe = true, timeoutMs = 4500 } 
           timeoutMs,
         );
         if (compJson?.id) {
+          clearProviderCooldown('football-data.org');
           anyOk = true;
           activeProvider = activeProvider || 'football-data.org';
           probeDetails.push('football-data.org live (HTTP 200)');
@@ -3637,6 +3922,13 @@ export async function checkFootballApiHealth({ probe = true, timeoutMs = 4500 } 
           probeDetails.push('football-data.org returned unexpected payload');
         }
       } catch (err) {
+        if (err?.httpStatus === 429) {
+          recordProviderCooldown('football-data.org', {
+            httpStatus: 429,
+            reason: err instanceof Error ? err.message : 'HTTP 429 rate limit',
+            cooldownMs: err?.retryAfterMs ?? null,
+          });
+        }
         probeDetails.push(`football-data.org: ${err instanceof Error ? err.message : 'Connection failed'}`);
       }
     }

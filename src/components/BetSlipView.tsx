@@ -40,6 +40,7 @@ const MARKET_MODE_OPTIONS = [
   { value: 'shots_tackles_fouls', label: 'Cat 5: Shots, SOT, Tackles & Fouls (27)' },
   { value: 'cards_bookings', label: 'Cat 6: Cards, Bookings & Sending Offs (17)' },
   { value: 'player_props', label: 'Cat 7: Player Props (22)' },
+  { value: 'teams_props', label: 'Teams Props (27)' },
   { value: 'double_chance', label: 'Double Chance Only' },
   { value: '1x2', label: 'Match Winner (1X2)' },
   { value: 'halves', label: '1st Half Goals' },

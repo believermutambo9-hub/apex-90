@@ -5,6 +5,8 @@ import { MarkdownWithCitations } from './MarkdownWithCitations';
 import { TeamPerformanceSparkline } from './TeamPerformanceSparkline';
 import { WinProbabilityChart } from './WinProbabilityChart';
 import { Stage4VerdictCard } from './Stage4VerdictCard';
+import { TeamCrest } from './TeamCrest';
+import { TeamsPropsDrawer } from './TeamsPropsDrawer';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
 
 interface PredictionCardProps {
@@ -132,6 +134,7 @@ export function PredictionCard({
         : [];
   const [showAllScanned, setShowAllScanned] = useState(false);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
+  const [showTeamsTab, setShowTeamsTab] = useState(false);
   const [marketTableScope, setMarketTableScope] = useState<'eligible' | 'full_catalog'>('eligible');
   const visibleAnalyzedMarkets = showAllScanned ? analyzedMarkets : analyzedMarkets.slice(0, 8);
   const filteredCatalogRows = catalogBreakdown.filter((row) => {
@@ -186,6 +189,15 @@ export function PredictionCard({
               ·
             </span>
             <span className="tabular-nums text-slate-300">{formatLocalKickoff(card.kickoff)}</span>
+            {card.dataSource && (
+              <>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span className="font-mono text-[10px] text-slate-400">
+                  {card.dataSource}
+                  {card.fetchedAt ? ` (${card.fetchedAt.slice(11, 16)} UTC)` : ''}
+                </span>
+              </>
+            )}
           </div>
           <span
             className={`shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold ${RISK_TEXT_STYLES[card.riskLevel]}`}
@@ -196,9 +208,12 @@ export function PredictionCard({
 
         <div className="relative grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 py-5 text-center sm:gap-4 sm:px-5 sm:py-6">
           <div className="flex flex-col items-center gap-2 min-w-0">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-400/45 bg-emerald-500/15 font-mono text-sm font-bold tracking-wider text-emerald-200 sm:h-12 sm:w-12">
-              {card.homeTeam.short}
-            </div>
+            <TeamCrest
+              teamName={card.homeTeam.name}
+              crestUrl={card.homeTeam.crestUrl}
+              size="lg"
+              surface="dark"
+            />
             <div className="w-full truncate font-display text-xl font-bold tracking-tight text-white sm:text-[28px]">
               {card.homeTeam.name}
             </div>
@@ -216,9 +231,12 @@ export function PredictionCard({
           </div>
 
           <div className="flex flex-col items-center gap-2 min-w-0">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-400/40 bg-amber-500/12 font-mono text-sm font-bold tracking-wider text-amber-200 sm:h-12 sm:w-12">
-              {card.awayTeam.short}
-            </div>
+            <TeamCrest
+              teamName={card.awayTeam.name}
+              crestUrl={card.awayTeam.crestUrl}
+              size="lg"
+              surface="dark"
+            />
             <div className="w-full truncate font-display text-xl font-bold tracking-tight text-white sm:text-[28px]">
               {card.awayTeam.name}
             </div>
@@ -704,8 +722,29 @@ export function PredictionCard({
                 All {totalCatalogCount}
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowTeamsTab((prev) => !prev)}
+              className={`font-sans rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                showTeamsTab
+                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              }`}
+            >
+              Teams (27)
+            </button>
           </div>
         </div>
+
+        {/* Dedicated Teams Tab / Drawer (all 27 TEAMS_PROPS markets) */}
+        {showTeamsTab && (
+          <TeamsPropsDrawer
+            fixtureId={card.fixtureId || card.verificationRecord?.fixture_id || null}
+            homeTeam={card.homeTeam}
+            awayTeam={card.awayTeam}
+            competition={card.competition}
+          />
+        )}
 
         {/* 7-Category Stat-Availability Grid */}
         {categoryCoverage.length > 0 && (

@@ -20,23 +20,24 @@ import {
   listAgentMemories,
   setAgentMemoryPinned,
 } from '../services/memoryStore.js';
+import { isAdminUser, requireAdmin, requireAuth } from '../src/middleware/auth.ts';
 import { logger } from '../services/logger.js';
 
 const router = express.Router();
 
 /**
  * GET /api/memory
- * Lists persistent agent memories (`is_pinned DESC, updated_at_cat DESC`).
- * Supports `?type=`, `?q=`, `?pinned=true|false`.
+ * Lists persistent agent memories scoped to the authenticated user (admins see all).
  */
-router.get('/', (req, res) => {
+router.get('/', requireAuth, (req, res) => {
   try {
     const type = typeof req.query.type === 'string' ? req.query.type.trim() : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const pinned = typeof req.query.pinned === 'string' ? req.query.pinned.trim() : '';
     const limit = Number.isFinite(Number(req.query.limit)) ? Number(req.query.limit) : 200;
+    const ownerUid = isAdminUser(req.user) ? '' : String(req.user?.uid || '');
 
-    const result = listAgentMemories({ type, q, pinned, limit });
+    const result = listAgentMemories({ type, q, pinned, limit, ownerUid });
     return res.json(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to list saved memories.';
@@ -47,9 +48,9 @@ router.get('/', (req, res) => {
 
 /**
  * POST /api/memory
- * Quick-adds a manual user note (`source_ref: 'manual_ui'`, `confidence: 1.0`).
+ * Quick-adds a manual user note owned by the authenticated user.
  */
-router.post('/', (req, res) => {
+router.post('/', requireAuth, (req, res) => {
   try {
     const body = req.body ?? {};
     const rawType = typeof body.memory_type === 'string' ? body.memory_type.trim().toLowerCase() : 'preference';
@@ -73,6 +74,7 @@ router.post('/', (req, res) => {
       subject_key: subjectKey,
       content,
       is_pinned: isPinned,
+      owner_uid: String(req.user?.uid || ''),
     });
 
     if (!created.ok) {
@@ -93,9 +95,9 @@ router.post('/', (req, res) => {
 
 /**
  * GET /api/memory/export
- * Downloads all saved agent memories as a clean JSON backup file.
+ * Downloads all saved agent memories as a clean JSON backup file (admin only).
  */
-router.get('/export', (_req, res) => {
+router.get('/export', requireAdmin, (_req, res) => {
   try {
     const payload = exportAllAgentMemories();
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -110,10 +112,10 @@ router.get('/export', (_req, res) => {
 
 /**
  * POST /api/memory/import
- * Imports agent memories when payload contains `{ memories: [...] }` (2 MB max),
+ * Imports agent memories when payload contains `{ memories: [...] }` (2 MB max, admin only),
  * or passes through via `next()` to `routes/memoryImportRoute.js` for CSV/match-records.
  */
-router.post('/import', (req, res, next) => {
+router.post('/import', requireAdmin, (req, res, next) => {
   try {
     if (!req.body || typeof req.body !== 'object' || !Array.isArray(req.body.memories)) {
       return next();
@@ -145,10 +147,9 @@ router.post('/import', (req, res, next) => {
 
 /**
  * DELETE /api/memory/unpinned
- * Clears ONLY non-pinned rows (`COALESCE(is_pinned, 0) = 0`), preserving pinned facts.
- * MUST stay registered BEFORE `DELETE /:id` so Express never casts "unpinned" as `:id`.
+ * Clears ONLY non-pinned rows (`COALESCE(is_pinned, 0) = 0`), admin only.
  */
-router.delete('/unpinned', (_req, res) => {
+router.delete('/unpinned', requireAdmin, (_req, res) => {
   try {
     const result = deleteUnpinnedAgentMemories();
     if (!result.ok) {
@@ -167,9 +168,9 @@ router.delete('/unpinned', (_req, res) => {
 
 /**
  * PATCH /api/memory/:id
- * Pins or unpins a specific memory row (`{ is_pinned: boolean }`).
+ * Pins or unpins a specific memory row (owner or admin only).
  */
-router.patch('/:id', (req, res, next) => {
+router.patch('/:id', requireAuth, (req, res, next) => {
   try {
     const rawId = String(req.params.id || '').trim();
     if (!/^\d+$/.test(rawId)) {
@@ -180,7 +181,10 @@ router.patch('/:id', (req, res, next) => {
       return res.status(400).json({ ok: false, error: 'Boolean "is_pinned" field is required.' });
     }
 
-    const result = setAgentMemoryPinned(rawId, is_pinned);
+    const result = setAgentMemoryPinned(rawId, is_pinned, {
+      ownerUid: String(req.user?.uid || ''),
+      isAdmin: isAdminUser(req.user),
+    });
     if (!result.ok) {
       return res.status(result.statusCode || 400).json({
         ok: false,
@@ -197,15 +201,18 @@ router.patch('/:id', (req, res, next) => {
 
 /**
  * DELETE /api/memory/:id
- * Deletes a single saved memory by numeric ID.
+ * Deletes a single saved memory by numeric ID (owner or admin only).
  */
-router.delete('/:id', (req, res, next) => {
+router.delete('/:id', requireAuth, (req, res, next) => {
   try {
     const rawId = String(req.params.id || '').trim();
     if (!/^\d+$/.test(rawId)) {
       return next();
     }
-    const result = deleteAgentMemoryById(rawId);
+    const result = deleteAgentMemoryById(rawId, {
+      ownerUid: String(req.user?.uid || ''),
+      isAdmin: isAdminUser(req.user),
+    });
     if (!result.ok) {
       return res.status(result.statusCode || 400).json({
         ok: false,

@@ -13,10 +13,13 @@ import { CACHE_TTLS, InMemoryTTLCache } from './cacheStore.js';
 import { logger } from './logger.js';
 import {
   buildCanonicalMatchId,
+  clearProviderCooldown,
   findCompletedMatchInHistory,
+  isProviderCoolingDown,
   listPendingRetryMatches,
   listUnsettledPredictions,
   normalizeTeamName,
+  recordProviderCooldown,
   settlePendingPredictionsForMatch,
   teamsMatch,
   toIsoDate,
@@ -24,6 +27,7 @@ import {
   upsertMatchRecord,
   voidPredictionsForMatch,
 } from './memoryService.js';
+import { paceProviderCall } from './providerPacer.js';
 import { searchWeb } from './webSearchService.js';
 import {
   addZambiaDays,
@@ -114,6 +118,19 @@ async function fetchJsonStrict(url, headers = {}, timeoutMs = HTTP_TIMEOUT_MS) {
       const body = await res.text().catch(() => '');
       const err = new Error(`HTTP ${res.status}: ${body.slice(0, 140)}`);
       err.status = res.status;
+      if (res.status === 429) {
+        const retryHeader = Number(res.headers.get('retry-after'));
+        const bodyWaitMatch = body.match(/wait\s+(\d+)\s*seconds?/i);
+        const waitSec =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : bodyWaitMatch
+              ? Number(bodyWaitMatch[1])
+              : null;
+        if (waitSec && Number.isFinite(waitSec)) {
+          err.retryAfterMs = Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000));
+        }
+      }
       throw err;
     }
     return await res.json();
@@ -124,8 +141,22 @@ async function fetchJsonStrict(url, headers = {}, timeoutMs = HTTP_TIMEOUT_MS) {
 
 function noteCooldown(key, err) {
   const status = Number(err?.status || 0);
+  const sharedName =
+    key === 'footballData'
+      ? 'football-data.org'
+      : key === 'apiFootball'
+        ? 'api-football'
+        : null;
   if (status === 429) {
-    resolverState.providerCooldownUntil[key] = Date.now() + 10 * 60 * 1000;
+    if (sharedName) {
+      recordProviderCooldown(sharedName, {
+        httpStatus: 429,
+        reason: err?.message || 'HTTP 429 rate limit',
+        cooldownMs: err?.retryAfterMs ?? null,
+      });
+    }
+    const waitMs = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : 62 * 1000;
+    resolverState.providerCooldownUntil[key] = Date.now() + waitMs;
   } else if (status >= 500) {
     resolverState.providerCooldownUntil[key] = Date.now() + 2 * 60 * 1000;
   }
@@ -234,7 +265,7 @@ async function fetchStatsForApiFootballFixture(fixtureId, homeId, awayId, header
 export async function queryApiFootballResult({ homeTeam, awayTeam, date, providerFixtureId }) {
   const apiKey = process.env.API_FOOTBALL_KEY?.trim();
   if (!apiKey) return { ok: false, skipped: true, reason: 'API_FOOTBALL_KEY unset' };
-  if (Date.now() < resolverState.providerCooldownUntil.apiFootball) {
+  if (Date.now() < resolverState.providerCooldownUntil.apiFootball || isProviderCoolingDown('api-football')) {
     return { ok: false, skipped: true, reason: 'API-Football cooldown active' };
   }
 
@@ -248,6 +279,10 @@ export async function queryApiFootballResult({ homeTeam, awayTeam, date, provide
         `https://v3.football.api-sports.io/fixtures?id=${encodeURIComponent(String(providerFixtureId))}`,
         headers,
       );
+      if (byId?.errors && Object.keys(byId.errors).length > 0 && /suspend|limit|quota|access/i.test(JSON.stringify(byId.errors))) {
+        recordProviderCooldown('api-football', { httpStatus: 403, reason: JSON.stringify(byId.errors).slice(0, 140) });
+        return { ok: false, skipped: true, reason: 'API-Football suspended/quota reached' };
+      }
       candidates = Array.isArray(byId?.response) ? byId.response : [];
     }
 
@@ -258,6 +293,10 @@ export async function queryApiFootballResult({ homeTeam, awayTeam, date, provide
           `https://v3.football.api-sports.io/fixtures?date=${encodeURIComponent(d)}`,
           headers,
         );
+        if (res?.errors && Object.keys(res.errors).length > 0 && /suspend|limit|quota|access/i.test(JSON.stringify(res.errors))) {
+          recordProviderCooldown('api-football', { httpStatus: 403, reason: JSON.stringify(res.errors).slice(0, 140) });
+          return { ok: false, skipped: true, reason: 'API-Football suspended/quota reached' };
+        }
         const list = Array.isArray(res?.response) ? res.response : [];
         const matched = list.find(
           (f) =>
@@ -354,7 +393,7 @@ export async function queryApiFootballResult({ homeTeam, awayTeam, date, provide
 export async function queryFootballDataResult({ homeTeam, awayTeam, date }) {
   const apiKey = process.env.FOOTBALL_DATA_API_KEY?.trim();
   if (!apiKey) return { ok: false, skipped: true, reason: 'FOOTBALL_DATA_API_KEY unset' };
-  if (Date.now() < resolverState.providerCooldownUntil.footballData) {
+  if (Date.now() < resolverState.providerCooldownUntil.footballData || isProviderCoolingDown('football-data.org')) {
     return { ok: false, skipped: true, reason: 'Football-Data cooldown active' };
   }
 
@@ -364,10 +403,12 @@ export async function queryFootballDataResult({ homeTeam, awayTeam, date }) {
   const dateTo = addZambiaDays(targetDate, 1);
 
   try {
+    await paceProviderCall('fapi:api.football-data.org', 6200);
     const data = await fetchJsonStrict(
       `https://api.football-data.org/v4/matches?dateFrom=${encodeURIComponent(dateFrom)}&dateTo=${encodeURIComponent(dateTo)}`,
       headers,
     );
+    clearProviderCooldown('football-data.org');
     const list = Array.isArray(data?.matches) ? data.matches : [];
     const match = list.find(
       (m) =>
@@ -940,7 +981,7 @@ export async function querySingleTeamScoreboardOutcome({ team, date } = {}) {
 
   // 1. API-Football check if configured
   const apiFootballKey = process.env.API_FOOTBALL_KEY?.trim();
-  if (apiFootballKey && Date.now() >= resolverState.providerCooldownUntil.apiFootball) {
+  if (apiFootballKey && Date.now() >= resolverState.providerCooldownUntil.apiFootball && !isProviderCoolingDown('api-football')) {
     try {
       const headers = { 'x-apisports-key': apiFootballKey };
       for (const d of [targetDate, addZambiaDays(targetDate, -1)]) {
@@ -948,6 +989,10 @@ export async function querySingleTeamScoreboardOutcome({ team, date } = {}) {
           `https://v3.football.api-sports.io/fixtures?date=${encodeURIComponent(d)}`,
           headers,
         );
+        if (res?.errors && Object.keys(res.errors).length > 0 && /suspend|limit|quota|access/i.test(JSON.stringify(res.errors))) {
+          recordProviderCooldown('api-football', { httpStatus: 403, reason: JSON.stringify(res.errors).slice(0, 140) });
+          break;
+        }
         const list = Array.isArray(res?.response) ? res.response : [];
         const found = list.find((f) => {
           const st = mapApiStatus(f?.fixture?.status?.short);
@@ -970,14 +1015,16 @@ export async function querySingleTeamScoreboardOutcome({ team, date } = {}) {
 
   // 2. Football-Data.org check if configured
   const fdKey = process.env.FOOTBALL_DATA_API_KEY?.trim();
-  if (fdKey && Date.now() >= resolverState.providerCooldownUntil.footballData) {
+  if (fdKey && Date.now() >= resolverState.providerCooldownUntil.footballData && !isProviderCoolingDown('football-data.org')) {
     try {
       const dateFrom = addZambiaDays(targetDate, -2);
       const dateTo = targetDate;
+      await paceProviderCall('fapi:api.football-data.org', 6200);
       const data = await fetchJsonStrict(
         `https://api.football-data.org/v4/matches?dateFrom=${encodeURIComponent(dateFrom)}&dateTo=${encodeURIComponent(dateTo)}`,
         { 'X-Auth-Token': fdKey },
       );
+      clearProviderCooldown('football-data.org');
       const list = (Array.isArray(data?.matches) ? data.matches : [])
         .filter((m) => {
           const st = String(m.status || '').toUpperCase();

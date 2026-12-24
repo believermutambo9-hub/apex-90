@@ -16,6 +16,7 @@ import type {
 } from '../types/chat';
 import { formatZambiaTimeCAT } from '../utils/zambiaTime';
 import { SettlementAlertsToggle } from './SettlementAlertToast';
+import { TeamCrest } from './TeamCrest';
 
 interface LiveTrackerViewProps {
   onInspectMatch?: (homeTeam: string, awayTeam: string, competition?: string) => void;
@@ -342,7 +343,15 @@ export function LiveTrackerView({ onInspectMatch }: LiveTrackerViewProps) {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-3 text-base font-bold text-slate-950 dark:text-white">
-                        <span className="truncate">{match.homeTeam}</span>
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <TeamCrest
+                            teamName={match.homeTeam}
+                            crestUrl={match.homeCrestUrl}
+                            size="sm"
+                            showPendingLabel={false}
+                          />
+                          <span className="truncate">{match.homeTeam}</span>
+                        </span>
                         {match.outcomeReport?.isPostponedOrVoid ||
                         ['PST', 'POSTPONED', 'CANC', 'CANCELLED', 'ABD', 'ABANDONED'].includes(
                           String(match.status || '').toUpperCase(),
@@ -362,7 +371,15 @@ export function LiveTrackerView({ onInspectMatch }: LiveTrackerViewProps) {
                             {match.score.home} - {match.score.away}
                           </span>
                         )}
-                        <span className="truncate">{match.awayTeam}</span>
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <TeamCrest
+                            teamName={match.awayTeam}
+                            crestUrl={match.awayCrestUrl}
+                            size="sm"
+                            showPendingLabel={false}
+                          />
+                          <span className="truncate">{match.awayTeam}</span>
+                        </span>
                       </div>
 
                       {(match.outcomeReport?.winnerCallout ||

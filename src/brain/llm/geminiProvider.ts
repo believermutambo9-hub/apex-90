@@ -141,7 +141,9 @@ export class GeminiProvider implements LLMProvider {
             this.requestTimeoutMs
           );
         });
-        return await Promise.race([fn(), timeout]);
+        const task = fn();
+        task.catch(() => {});
+        return await Promise.race([task, timeout]);
       } catch (err) {
         lastError = err;
         if (attempt < this.maxRetries && isRetryableError(err)) {

@@ -739,6 +739,87 @@ class MemoryDatabaseAdapter {
         payload_json TEXT NOT NULL,
         saved_at_cat TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS team_crests (
+        team_id TEXT PRIMARY KEY,
+        team_name TEXT,
+        team_name_norm TEXT,
+        crest_url TEXT,
+        crest_source TEXT NOT NULL DEFAULT 'missing',
+        verified INTEGER NOT NULL DEFAULT 0,
+        data_source TEXT NOT NULL,
+        fetched_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_team_crests_name_norm
+        ON team_crests (team_name_norm);
+
+      CREATE TABLE IF NOT EXISTS fixtures_snapshot (
+        fixture_id TEXT PRIMARY KEY,
+        home_team_id TEXT,
+        home_team TEXT NOT NULL,
+        home_crest_url TEXT,
+        away_team_id TEXT,
+        away_team TEXT NOT NULL,
+        away_crest_url TEXT,
+        competition TEXT,
+        kickoff_utc TEXT,
+        kickoff_cat TEXT,
+        status TEXT,
+        score TEXT,
+        venue TEXT,
+        data_source TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fixtures_snapshot_kickoff
+        ON fixtures_snapshot (kickoff_utc DESC);
+
+      CREATE TABLE IF NOT EXISTS market_odds_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fixture_id TEXT NOT NULL,
+        market_key TEXT NOT NULL,
+        line_key TEXT NOT NULL DEFAULT 'NULL',
+        line_value REAL,
+        over_odds REAL,
+        under_odds REAL,
+        is_locked INTEGER NOT NULL DEFAULT 1,
+        provider_source TEXT NOT NULL DEFAULT 'unavailable',
+        fetched_at_cat TEXT NOT NULL,
+        provenance TEXT NOT NULL DEFAULT '',
+        UNIQUE(fixture_id, market_key, line_key, provider_source)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_market_odds_fixture_key
+        ON market_odds_snapshots (fixture_id, market_key);
+
+      CREATE TABLE IF NOT EXISTS app_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid TEXT UNIQUE NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        display_name TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_predictions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        owner_uid TEXT NOT NULL,
+        match_title TEXT NOT NULL,
+        competition TEXT NOT NULL,
+        kickoff TEXT NOT NULL,
+        risk_level TEXT NOT NULL,
+        best_pick TEXT NOT NULL,
+        confidence TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        card_payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_saved_predictions_owner_uid
+        ON saved_predictions (owner_uid, created_at DESC);
     `);
   }
 
@@ -4967,10 +5048,12 @@ export function getProviderLookupCacheStats() {
 const PROVIDER_COOLDOWN_MEM = new Map();
 
 function normalizeProviderKey(name) {
-  return String(name || '').trim().toLowerCase();
+  const key = String(name || '').trim().toLowerCase();
+  if (key === 'football-data') return 'football-data.org';
+  return key;
 }
 
-function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures = 1) {
+function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures = 1, providerKey = '') {
   const lower = String(reason || '').toLowerCase();
   const code = Number(httpStatus || 0);
 
@@ -4995,11 +5078,32 @@ function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures =
   }
 
   if (code === 429 || lower.includes('rate limit') || lower.includes('rate-limit')) {
+    const waitMatch = lower.match(/wait\s+(\d+)\s*seconds?/);
+    if (waitMatch) {
+      const waitSec = Number(waitMatch[1]);
+      if (Number.isFinite(waitSec) && waitSec > 0) {
+        return Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000));
+      }
+    }
+    if (providerKey === 'football-data.org') {
+      return 62 * 1000;
+    }
     const mult = Math.min(5, Math.max(1, Number(consecutiveFailures) || 1));
     return mult * 90 * 1000;
   }
 
   if (code === 403 || code === 202 || lower.includes('captcha') || lower.includes('anti-bot')) {
+    return 3 * 60 * 1000;
+  }
+
+  if (
+    code === 503 ||
+    code === 504 ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('unavailable') ||
+    lower.includes('timeout')
+  ) {
     return 3 * 60 * 1000;
   }
 
@@ -5103,14 +5207,19 @@ export function recordProviderCooldown(
 
   const existing = PROVIDER_COOLDOWN_MEM.get(key) || getProviderCooldownInfo(key);
   const consecutiveFailures = Number(existing?.consecutiveFailures || 0) + 1;
-  const durationMs =
-    Number.isFinite(Number(cooldownMs)) && Number(cooldownMs) > 0
-      ? Number(cooldownMs)
-      : resolveDefaultCooldownMs(httpStatus, reason, consecutiveFailures);
+  const hasExplicitCooldown = Number.isFinite(Number(cooldownMs)) && Number(cooldownMs) > 0;
+  const durationMs = hasExplicitCooldown
+    ? Number(cooldownMs)
+    : resolveDefaultCooldownMs(httpStatus, reason, consecutiveFailures, key);
 
   const now = new Date();
   const nowMs = now.getTime();
-  const cooldownUntilMs = durationMs > 0 ? Math.max(nowMs + durationMs, Number(existing?.cooldownUntilMs || 0)) : 0;
+  const cooldownUntilMs =
+    durationMs > 0
+      ? hasExplicitCooldown
+        ? nowMs + durationMs
+        : Math.max(nowMs + durationMs, Number(existing?.cooldownUntilMs || 0))
+      : 0;
   const rawReason = String(reason || '').slice(0, 220);
   const cleanReason =
     Number(httpStatus) === 432 || /usage limit|exceeded/i.test(rawReason)
@@ -5573,6 +5682,761 @@ export function deleteStage4Verdict(fixtureId) {
   }
   return { deleted, fixture_id: key };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Team Crests & Fixtures Snapshot Storage (Provenance: crest_url, source)    */
+/* -------------------------------------------------------------------------- */
+
+function normalizeCrestTeamName(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function upsertTeamCrest({
+  teamId,
+  teamName = '',
+  crestUrl = null,
+  crestSource = 'missing',
+  verified = false,
+  dataSource = 'unknown',
+  fetchedAt = new Date().toISOString(),
+}) {
+  const safeTeamId = String(teamId || '').trim();
+  if (!safeTeamId) return { saved: false, reason: 'Missing teamId' };
+  adapter.init();
+  const teamNameClean = String(teamName || '').trim() || null;
+  const teamNameNorm = normalizeCrestTeamName(teamNameClean);
+  const urlClean = crestUrl ? String(crestUrl).trim() : null;
+  const sourceClean = String(crestSource || (urlClean ? 'provider_api' : 'missing'));
+  const verifiedInt = verified && urlClean ? 1 : 0;
+  const dataSourceClean = String(dataSource || 'unknown');
+  const fetchedAtClean = String(fetchedAt || new Date().toISOString());
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      adapter.db
+        .prepare(
+          `INSERT INTO team_crests (
+            team_id, team_name, team_name_norm, crest_url, crest_source,
+            verified, data_source, fetched_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(team_id) DO UPDATE SET
+            team_name = COALESCE(excluded.team_name, team_crests.team_name),
+            team_name_norm = COALESCE(excluded.team_name_norm, team_crests.team_name_norm),
+            crest_url = CASE
+              WHEN excluded.verified = 1 THEN excluded.crest_url
+              WHEN team_crests.verified = 1 THEN team_crests.crest_url
+              ELSE excluded.crest_url
+            END,
+            crest_source = CASE
+              WHEN excluded.verified = 1 THEN excluded.crest_source
+              WHEN team_crests.verified = 1 THEN team_crests.crest_source
+              ELSE excluded.crest_source
+            END,
+            verified = MAX(team_crests.verified, excluded.verified),
+            data_source = excluded.data_source,
+            fetched_at = excluded.fetched_at`,
+        )
+        .run(
+          safeTeamId,
+          teamNameClean,
+          teamNameNorm || null,
+          urlClean,
+          sourceClean,
+          verifiedInt,
+          dataSourceClean,
+          fetchedAtClean,
+        );
+      return { saved: true, team_id: safeTeamId };
+    } catch (err) {
+      return { saved: false, reason: err instanceof Error ? err.message : 'SQLite crest upsert failed' };
+    }
+  }
+
+  if (!Array.isArray(adapter.jsonStore.team_crests)) {
+    adapter.jsonStore.team_crests = [];
+  }
+  const idx = adapter.jsonStore.team_crests.findIndex((r) => r.team_id === safeTeamId);
+  const row = {
+    team_id: safeTeamId,
+    team_name: teamNameClean,
+    team_name_norm: teamNameNorm || null,
+    crest_url: urlClean,
+    crest_source: sourceClean,
+    verified: Boolean(verifiedInt),
+    data_source: dataSourceClean,
+    fetched_at: fetchedAtClean,
+  };
+  if (idx >= 0) {
+    const prev = adapter.jsonStore.team_crests[idx];
+    adapter.jsonStore.team_crests[idx] = {
+      ...prev,
+      ...row,
+      crest_url: row.verified ? row.crest_url : prev.verified ? prev.crest_url : row.crest_url,
+      crest_source: row.verified ? row.crest_source : prev.verified ? prev.crest_source : row.crest_source,
+      verified: Boolean(prev.verified || row.verified),
+    };
+  } else {
+    adapter.jsonStore.team_crests.push(row);
+  }
+  adapter.flushJson();
+  return { saved: true, team_id: safeTeamId };
+}
+
+export function getTeamCrest(teamId) {
+  const key = String(teamId || '').trim();
+  if (!key) return null;
+  adapter.init();
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const row = adapter.db.prepare(`SELECT * FROM team_crests WHERE team_id = ?`).get(key);
+      if (!row) return null;
+      return {
+        team_id: row.team_id,
+        team_name: row.team_name,
+        crest_url: row.crest_url || null,
+        crest_source: row.crest_source || 'missing',
+        verified: Boolean(row.verified),
+        data_source: row.data_source,
+        fetched_at: row.fetched_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const row = (adapter.jsonStore.team_crests || []).find((r) => r.team_id === key);
+  return row ? { ...row, verified: Boolean(row.verified) } : null;
+}
+
+export function getTeamCrestByName(teamName) {
+  const norm = normalizeCrestTeamName(teamName);
+  if (!norm) return null;
+  adapter.init();
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const row = adapter.db
+        .prepare(
+          `SELECT * FROM team_crests
+           WHERE team_name_norm = ?
+           ORDER BY verified DESC, fetched_at DESC
+           LIMIT 1`,
+        )
+        .get(norm);
+      if (!row) return null;
+      return {
+        team_id: row.team_id,
+        team_name: row.team_name,
+        crest_url: row.crest_url || null,
+        crest_source: row.crest_source || 'missing',
+        verified: Boolean(row.verified),
+        data_source: row.data_source,
+        fetched_at: row.fetched_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const matches = (adapter.jsonStore.team_crests || []).filter((r) => r.team_name_norm === norm);
+  matches.sort((a, b) => Number(Boolean(b.verified)) - Number(Boolean(a.verified)) || String(b.fetched_at).localeCompare(String(a.fetched_at)));
+  return matches[0] ? { ...matches[0], verified: Boolean(matches[0].verified) } : null;
+}
+
+export function upsertFixturesSnapshot(fixtures = []) {
+  if (!Array.isArray(fixtures) || fixtures.length === 0) return { savedCount: 0 };
+  adapter.init();
+  let savedCount = 0;
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const stmt = adapter.db.prepare(
+      `INSERT INTO fixtures_snapshot (
+        fixture_id, home_team_id, home_team, home_crest_url,
+        away_team_id, away_team, away_crest_url,
+        competition, kickoff_utc, kickoff_cat, status, score, venue,
+        data_source, fetched_at, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(fixture_id) DO UPDATE SET
+        home_team_id = excluded.home_team_id,
+        home_team = excluded.home_team,
+        home_crest_url = COALESCE(excluded.home_crest_url, fixtures_snapshot.home_crest_url),
+        away_team_id = excluded.away_team_id,
+        away_team = excluded.away_team,
+        away_crest_url = COALESCE(excluded.away_crest_url, fixtures_snapshot.away_crest_url),
+        competition = excluded.competition,
+        kickoff_utc = excluded.kickoff_utc,
+        kickoff_cat = excluded.kickoff_cat,
+        status = excluded.status,
+        score = excluded.score,
+        venue = excluded.venue,
+        data_source = excluded.data_source,
+        fetched_at = excluded.fetched_at,
+        payload_json = excluded.payload_json`,
+    );
+
+    for (const f of fixtures) {
+      const fixtureId = String(f.fixture_id || f.id || '').trim();
+      if (!fixtureId || !f.homeTeam || !f.awayTeam) continue;
+      const fetchedAt = String(f.fetchedAt || f.fetched_at || new Date().toISOString());
+      const dataSource = String(f.dataSource || f.data_source || f.provider || 'unknown');
+      try {
+        stmt.run(
+          fixtureId,
+          f.homeTeamId ? String(f.homeTeamId) : null,
+          String(f.homeTeam),
+          f.homeCrestUrl || null,
+          f.awayTeamId ? String(f.awayTeamId) : null,
+          String(f.awayTeam),
+          f.awayCrestUrl || null,
+          f.competition || null,
+          f.utcDate || f.kickoff_utc || null,
+          f.kickoffCat || f.kickoff_cat || null,
+          f.status || null,
+          f.score ?? null,
+          f.venue || null,
+          dataSource,
+          fetchedAt,
+          JSON.stringify(f),
+        );
+        savedCount += 1;
+      } catch {
+        // Skip malformed fixture rows without failing batch
+      }
+    }
+    return { savedCount };
+  }
+
+  if (!Array.isArray(adapter.jsonStore.fixtures_snapshot)) {
+    adapter.jsonStore.fixtures_snapshot = [];
+  }
+  for (const f of fixtures) {
+    const fixtureId = String(f.fixture_id || f.id || '').trim();
+    if (!fixtureId || !f.homeTeam || !f.awayTeam) continue;
+    const fetchedAt = String(f.fetchedAt || f.fetched_at || new Date().toISOString());
+    const dataSource = String(f.dataSource || f.data_source || f.provider || 'unknown');
+    const row = {
+      fixture_id: fixtureId,
+      home_team_id: f.homeTeamId ? String(f.homeTeamId) : null,
+      home_team: String(f.homeTeam),
+      home_crest_url: f.homeCrestUrl || null,
+      away_team_id: f.awayTeamId ? String(f.awayTeamId) : null,
+      away_team: String(f.awayTeam),
+      away_crest_url: f.awayCrestUrl || null,
+      competition: f.competition || null,
+      kickoff_utc: f.utcDate || f.kickoff_utc || null,
+      kickoff_cat: f.kickoffCat || f.kickoff_cat || null,
+      status: f.status || null,
+      score: f.score ?? null,
+      venue: f.venue || null,
+      data_source: dataSource,
+      fetched_at: fetchedAt,
+      payload_json: JSON.stringify(f),
+    };
+    const idx = adapter.jsonStore.fixtures_snapshot.findIndex((r) => r.fixture_id === fixtureId);
+    if (idx >= 0) adapter.jsonStore.fixtures_snapshot[idx] = row;
+    else adapter.jsonStore.fixtures_snapshot.push(row);
+    savedCount += 1;
+  }
+  adapter.flushJson();
+  return { savedCount };
+}
+
+function hydrateFixtureSnapshotRow(row) {
+  let payload = {};
+  try {
+    payload = row.payload_json ? JSON.parse(row.payload_json) : {};
+  } catch {
+    payload = {};
+  }
+  return {
+    ...payload,
+    id: payload.id ?? row.fixture_id,
+    fixture_id: row.fixture_id,
+    homeTeamId: row.home_team_id ?? payload.homeTeamId ?? null,
+    homeTeam: row.home_team,
+    homeCrestUrl: row.home_crest_url || payload.homeCrestUrl || null,
+    awayTeamId: row.away_team_id ?? payload.awayTeamId ?? null,
+    awayTeam: row.away_team,
+    awayCrestUrl: row.away_crest_url || payload.awayCrestUrl || null,
+    competition: row.competition || payload.competition || 'Football',
+    utcDate: row.kickoff_utc || payload.utcDate || '',
+    kickoffCat: row.kickoff_cat || payload.kickoffCat || null,
+    status: row.status || payload.status || 'UNVERIFIED',
+    score: row.score ?? payload.score ?? null,
+    venue: row.venue || payload.venue || null,
+    provider: row.data_source,
+    data_source: row.data_source,
+    dataSource: row.data_source,
+    fetched_at: row.fetched_at,
+    fetchedAt: row.fetched_at,
+    crest_url: {
+      home: row.home_crest_url || null,
+      away: row.away_crest_url || null,
+    },
+  };
+}
+
+export function listFixturesSnapshot({ limit = 40, team = '', league = '', date = '' } = {}) {
+  adapter.init();
+  const maxRows = Math.max(1, Math.min(200, Number(limit) || 40));
+  const teamNeedle = String(team || '').trim().toLowerCase();
+  const leagueNeedle = String(league || '').trim().toLowerCase();
+  const dateNeedle = String(date || '').trim();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const clauses = [];
+      const params = [];
+      if (teamNeedle) {
+        clauses.push('(LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)');
+        params.push(`%${teamNeedle}%`, `%${teamNeedle}%`);
+      }
+      if (leagueNeedle) {
+        clauses.push('LOWER(COALESCE(competition, \'\')) LIKE ?');
+        params.push(`%${leagueNeedle}%`);
+      }
+      if (dateNeedle && /^\d{4}-\d{2}-\d{2}$/.test(dateNeedle)) {
+        clauses.push('kickoff_utc LIKE ?');
+        params.push(`${dateNeedle}%`);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = adapter.db
+        .prepare(`SELECT * FROM fixtures_snapshot ${whereSql} ORDER BY fetched_at DESC, kickoff_utc ASC LIMIT ?`)
+        .all(...params, maxRows);
+      return rows.map(hydrateFixtureSnapshotRow);
+    } catch {
+      return [];
+    }
+  }
+
+  let items = (adapter.jsonStore.fixtures_snapshot || []).map(hydrateFixtureSnapshotRow);
+  if (teamNeedle) {
+    items = items.filter(
+      (f) => f.homeTeam.toLowerCase().includes(teamNeedle) || f.awayTeam.toLowerCase().includes(teamNeedle),
+    );
+  }
+  if (leagueNeedle) {
+    items = items.filter((f) => String(f.competition || '').toLowerCase().includes(leagueNeedle));
+  }
+  if (dateNeedle && /^\d{4}-\d{2}-\d{2}$/.test(dateNeedle)) {
+    items = items.filter((f) => String(f.utcDate || '').startsWith(dateNeedle));
+  }
+  return items.slice(0, maxRows);
+}
+
+export function getFixtureSnapshotById(fixtureId) {
+  const key = String(fixtureId || '').trim();
+  if (!key) return null;
+  adapter.init();
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const row =
+        adapter.db.prepare(`SELECT * FROM fixtures_snapshot WHERE fixture_id = ?`).get(key) ||
+        adapter.db
+          .prepare(`SELECT * FROM fixtures_snapshot WHERE substr(fixture_id, -length(?) - 1) = '_' || ? ORDER BY fetched_at DESC LIMIT 1`)
+          .get(key, key);
+      return row ? hydrateFixtureSnapshotRow(row) : null;
+    } catch {
+      return null;
+    }
+  }
+  const row = (adapter.jsonStore.fixtures_snapshot || []).find(
+    (r) => r.fixture_id === key || String(r.fixture_id || '').endsWith(`_${key}`),
+  );
+  return row ? hydrateFixtureSnapshotRow(row) : null;
+}
+
+function hydrateMarketOddsRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  const lineVal =
+    row.line_value === null || row.line_value === undefined || row.line_value === ''
+      ? null
+      : Number(row.line_value);
+  const overOdds =
+    row.over_odds === null || row.over_odds === undefined || row.over_odds === ''
+      ? null
+      : Number(row.over_odds);
+  const underOdds =
+    row.under_odds === null || row.under_odds === undefined || row.under_odds === ''
+      ? null
+      : Number(row.under_odds);
+  return {
+    fixture_id: String(row.fixture_id || ''),
+    market_key: String(row.market_key || '').trim().toLowerCase(),
+    line_value: Number.isFinite(lineVal) ? lineVal : null,
+    over_odds: Number.isFinite(overOdds) ? overOdds : null,
+    under_odds: Number.isFinite(underOdds) ? underOdds : null,
+    is_locked: Boolean(row.is_locked),
+    provider_source: String(row.provider_source || 'unavailable'),
+    fetched_at_cat: String(row.fetched_at_cat || formatZambiaIsoNow()),
+    provenance: String(row.provenance || ''),
+  };
+}
+
+/**
+ * Persists normalized market_odds_snapshots rows (INSERT/UPDATE keyed by fixture_id, market_key, line_key, provider_source).
+ */
+export function upsertMarketOddsSnapshots(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return { saved: 0 };
+  adapter.init();
+  const normalizedRows = rows
+    .filter((r) => r && r.fixture_id && r.market_key)
+    .map((r) => {
+      const lineNum =
+        r.line_value === null || r.line_value === undefined || r.line_value === ''
+          ? null
+          : Number(r.line_value);
+      const lineValue = Number.isFinite(lineNum) ? lineNum : null;
+      const overNum =
+        r.over_odds === null || r.over_odds === undefined || r.over_odds === ''
+          ? null
+          : Number(r.over_odds);
+      const underNum =
+        r.under_odds === null || r.under_odds === undefined || r.under_odds === ''
+          ? null
+          : Number(r.under_odds);
+      return {
+        fixture_id: String(r.fixture_id).trim(),
+        market_key: String(r.market_key).trim().toLowerCase(),
+        line_key: lineValue === null ? 'NULL' : String(lineValue),
+        line_value: lineValue,
+        over_odds: Number.isFinite(overNum) && overNum > 1.0 ? Number(overNum.toFixed(2)) : null,
+        under_odds: Number.isFinite(underNum) && underNum > 1.0 ? Number(underNum.toFixed(2)) : null,
+        is_locked: r.is_locked ? 1 : 0,
+        provider_source: String(r.provider_source || 'unavailable').trim(),
+        fetched_at_cat: String(r.fetched_at_cat || formatZambiaIsoNow()).trim(),
+        provenance: String(r.provenance || '').trim(),
+      };
+    });
+
+  if (normalizedRows.length === 0) return { saved: 0 };
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const stmt = adapter.db.prepare(`
+      INSERT INTO market_odds_snapshots (
+        fixture_id, market_key, line_key, line_value,
+        over_odds, under_odds, is_locked, provider_source,
+        fetched_at_cat, provenance
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(fixture_id, market_key, line_key, provider_source) DO UPDATE SET
+        line_value = excluded.line_value,
+        over_odds = excluded.over_odds,
+        under_odds = excluded.under_odds,
+        is_locked = excluded.is_locked,
+        fetched_at_cat = excluded.fetched_at_cat,
+        provenance = excluded.provenance
+    `);
+    try {
+      adapter.db.exec('BEGIN IMMEDIATE;');
+      for (const r of normalizedRows) {
+        stmt.run(
+          r.fixture_id,
+          r.market_key,
+          r.line_key,
+          r.line_value,
+          r.over_odds,
+          r.under_odds,
+          r.is_locked,
+          r.provider_source,
+          r.fetched_at_cat,
+          r.provenance,
+        );
+      }
+      adapter.db.exec('COMMIT;');
+      return { saved: normalizedRows.length };
+    } catch (err) {
+      try {
+        adapter.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      logger.warn(`upsertMarketOddsSnapshots failed: ${err?.message || err}`);
+      return { saved: 0, error: err?.message || String(err) };
+    }
+  }
+
+  if (!Array.isArray(adapter.jsonStore.market_odds_snapshots)) {
+    adapter.jsonStore.market_odds_snapshots = [];
+  }
+  for (const r of normalizedRows) {
+    const idx = adapter.jsonStore.market_odds_snapshots.findIndex(
+      (item) =>
+        item.fixture_id === r.fixture_id &&
+        item.market_key === r.market_key &&
+        item.line_key === r.line_key &&
+        item.provider_source === r.provider_source,
+    );
+    if (idx >= 0) adapter.jsonStore.market_odds_snapshots[idx] = r;
+    else adapter.jsonStore.market_odds_snapshots.push(r);
+  }
+  adapter.saveJson?.();
+  return { saved: normalizedRows.length };
+}
+
+/**
+ * Fetches stored market_odds_snapshots for a fixture with optional market_key filter.
+ */
+export function getMarketOddsSnapshots({ fixtureId = '', marketKey = '' } = {}) {
+  const cleanId = String(fixtureId || '').trim();
+  if (!cleanId) return [];
+  const keyFilter = String(marketKey || '').trim().toLowerCase();
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      if (keyFilter) {
+        const rows = adapter.db
+          .prepare(
+            `SELECT * FROM market_odds_snapshots
+             WHERE (fixture_id = ? OR substr(fixture_id, -length(?) - 1) = '_' || ?)
+               AND market_key = ?
+             ORDER BY market_key ASC, line_value ASC`,
+          )
+          .all(cleanId, cleanId, cleanId, keyFilter);
+        return rows.map(hydrateMarketOddsRow).filter(Boolean);
+      }
+      const rows = adapter.db
+        .prepare(
+          `SELECT * FROM market_odds_snapshots
+           WHERE fixture_id = ? OR substr(fixture_id, -length(?) - 1) = '_' || ?
+           ORDER BY market_key ASC, line_value ASC`,
+        )
+        .all(cleanId, cleanId, cleanId);
+      return rows.map(hydrateMarketOddsRow).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  return (adapter.jsonStore.market_odds_snapshots || [])
+    .filter((r) => {
+      const idMatch = r.fixture_id === cleanId || String(r.fixture_id || '').endsWith(`_${cleanId}`);
+      if (!idMatch) return false;
+      if (keyFilter && String(r.market_key || '').toLowerCase() !== keyFilter) return false;
+      return true;
+    })
+    .map(hydrateMarketOddsRow)
+    .filter(Boolean);
+}
+
+/**
+ * Loads real per-match team statistics from historical_match_stats for computing
+ * TEAMS_PROPS baselines (shots, SOT, fouls, offsides, etc.). Missing columns stay null.
+ */
+export function getTeamHistoricalPropStats(teamName, limit = 25) {
+  const rawName = String(teamName || '').trim();
+  if (!rawName) return [];
+  const norm = normalizeTeamKey(rawName);
+  const maxRows = Math.max(1, Math.min(100, Number(limit) || 25));
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const rows = adapter.db
+        .prepare(
+          `SELECT s.fixture_key, s.team_side, s.team_name,
+                  s.shots_total, s.shots_on_target, s.fouls, s.offsides,
+                  s.corners, s.yellow_cards, s.red_cards, s.booking_points, s.possession_pct,
+                  m.match_date_cat
+           FROM historical_match_stats s
+           JOIN historical_matches m ON m.fixture_key = s.fixture_key
+           WHERE LOWER(s.team_name) = LOWER(?) OR LOWER(s.team_name) LIKE ?
+           ORDER BY m.match_date_cat DESC
+           LIMIT ?`,
+        )
+        .all(rawName, `%${norm || rawName.toLowerCase()}%`, maxRows);
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Unified SQLite User Profile & Saved Predictions storage (replaces PostgreSQL dependency).
+ * @param {string} uid
+ * @param {string} [email]
+ * @param {string | null} [displayName]
+ */
+export function upsertAppUser(uid, email = '', displayName = null) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) throw new Error('User uid is required.');
+  const cleanEmail = String(email || '').trim();
+  const cleanDisplayName = displayName ? String(displayName).trim() : null;
+  const nowIso = new Date().toISOString();
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    adapter.db
+      .prepare(
+        `INSERT INTO app_users (uid, email, display_name, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           email = excluded.email,
+           display_name = excluded.display_name,
+           updated_at = excluded.updated_at`,
+      )
+      .run(cleanUid, cleanEmail, cleanDisplayName, nowIso, nowIso);
+    const row = adapter.db
+      .prepare(`SELECT id, uid, email, display_name, created_at, updated_at FROM app_users WHERE uid = ?`)
+      .get(cleanUid);
+    return {
+      id: Number(row.id),
+      uid: row.uid,
+      email: row.email,
+      displayName: row.display_name ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  if (!Array.isArray(adapter.jsonStore.app_users)) {
+    adapter.jsonStore.app_users = [];
+  }
+  let existing = adapter.jsonStore.app_users.find((u) => u.uid === cleanUid);
+  if (existing) {
+    existing.email = cleanEmail;
+    existing.displayName = cleanDisplayName;
+    existing.updatedAt = nowIso;
+  } else {
+    existing = {
+      id: adapter.jsonStore.app_users.length + 1,
+      uid: cleanUid,
+      email: cleanEmail,
+      displayName: cleanDisplayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    adapter.jsonStore.app_users.push(existing);
+  }
+  adapter.saveJson?.();
+  return existing;
+}
+
+export function listSavedPredictionsByUid(uid) {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) return [];
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const rows = adapter.db
+      .prepare(
+        `SELECT id, match_title, competition, kickoff, risk_level,
+                best_pick, confidence, notes, card_payload_json, created_at
+         FROM saved_predictions
+         WHERE owner_uid = ?
+         ORDER BY id DESC`,
+      )
+      .all(cleanUid);
+    return rows.map((r) => ({
+      id: Number(r.id),
+      matchTitle: r.match_title,
+      competition: r.competition,
+      kickoff: r.kickoff,
+      riskLevel: r.risk_level,
+      bestPick: r.best_pick,
+      confidence: r.confidence,
+      notes: r.notes || '',
+      cardPayloadJson: r.card_payload_json,
+      createdAt: r.created_at,
+    }));
+  }
+
+  return (adapter.jsonStore.saved_predictions || [])
+    .filter((r) => r.ownerUid === cleanUid)
+    .sort((a, b) => Number(b.id) - Number(a.id));
+}
+
+export function insertSavedPrediction(params = {}) {
+  const userRow = upsertAppUser(params.uid, params.email || '', params.displayName ?? null);
+  const nowIso = new Date().toISOString();
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const info = adapter.db
+      .prepare(
+        `INSERT INTO saved_predictions (
+           user_id, owner_uid, match_title, competition, kickoff,
+           risk_level, best_pick, confidence, notes, card_payload_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        userRow.id,
+        userRow.uid,
+        String(params.matchTitle || '').trim(),
+        String(params.competition || 'Football Match').trim(),
+        String(params.kickoff || 'TBD').trim(),
+        String(params.riskLevel || 'Medium').trim(),
+        String(params.bestPick || 'Match Pick').trim(),
+        String(params.confidence || '').trim(),
+        String(params.notes || '').trim(),
+        String(params.cardPayloadJson || '{}'),
+        nowIso,
+      );
+    const id = Number(info.lastInsertRowid);
+    return {
+      id,
+      userId: userRow.id,
+      matchTitle: String(params.matchTitle || '').trim(),
+      competition: String(params.competition || 'Football Match').trim(),
+      kickoff: String(params.kickoff || 'TBD').trim(),
+      riskLevel: String(params.riskLevel || 'Medium').trim(),
+      bestPick: String(params.bestPick || 'Match Pick').trim(),
+      confidence: String(params.confidence || '').trim(),
+      notes: String(params.notes || '').trim(),
+      cardPayloadJson: String(params.cardPayloadJson || '{}'),
+      createdAt: nowIso,
+    };
+  }
+
+  if (!Array.isArray(adapter.jsonStore.saved_predictions)) {
+    adapter.jsonStore.saved_predictions = [];
+  }
+  const row = {
+    id: adapter.jsonStore.saved_predictions.length + 1,
+    userId: userRow.id,
+    ownerUid: userRow.uid,
+    matchTitle: String(params.matchTitle || '').trim(),
+    competition: String(params.competition || 'Football Match').trim(),
+    kickoff: String(params.kickoff || 'TBD').trim(),
+    riskLevel: String(params.riskLevel || 'Medium').trim(),
+    bestPick: String(params.bestPick || 'Match Pick').trim(),
+    confidence: String(params.confidence || '').trim(),
+    notes: String(params.notes || '').trim(),
+    cardPayloadJson: String(params.cardPayloadJson || '{}'),
+    createdAt: nowIso,
+  };
+  adapter.jsonStore.saved_predictions.push(row);
+  adapter.saveJson?.();
+  return row;
+}
+
+export function deleteSavedPredictionByUid(uid, predictionId) {
+  const cleanUid = String(uid || '').trim();
+  const idNum = Number(predictionId);
+  if (!cleanUid || !Number.isInteger(idNum) || idNum <= 0) return false;
+  adapter.init();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const info = adapter.db
+      .prepare(`DELETE FROM saved_predictions WHERE id = ? AND owner_uid = ?`)
+      .run(idNum, cleanUid);
+    return Number(info?.changes || 0) > 0;
+  }
+
+  const list = adapter.jsonStore.saved_predictions || [];
+  const idx = list.findIndex((r) => Number(r.id) === idNum && r.ownerUid === cleanUid);
+  if (idx < 0) return false;
+  list.splice(idx, 1);
+  adapter.saveJson?.();
+  return true;
+}
+
+
+
 
 
 

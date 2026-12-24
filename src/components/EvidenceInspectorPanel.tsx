@@ -12,6 +12,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { EvidenceGateEvaluation, HistoricalRecallData, SearchSource } from '../types/chat';
+import { authFetch } from '../utils/authFetch';
 
 interface EvidenceInspectorPanelProps {
   answerText: string;
@@ -83,7 +84,7 @@ export function EvidenceInspectorPanel({
     setGradingStatus('saving');
     setGradeError(null);
     try {
-      const res = await fetch('/api/research/outcome', {
+      const res = await authFetch('/api/research/outcome', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

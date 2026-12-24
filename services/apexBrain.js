@@ -17,6 +17,7 @@ import {
   CHAT_INTENTS,
   classifyChatIntent,
   resolveSessionId,
+  resolveTeamFixtureSignal,
   runCasualChatBrain,
   runLiveStatusResponder,
   runMatchResultResponder,
@@ -35,6 +36,8 @@ import {
   appendChatSessionTurns,
   getMemoryStats,
   getResultsSummaryByDate,
+  getScheduledUpcomingFromMemory,
+  getTeamCrestByName,
   getTeamHistoricalMatches,
   logPredictionToMemory,
   resolveCanonicalTeamDisplayName,
@@ -339,6 +342,11 @@ function buildPredictionCardFromVerdict(
       : []),
   ];
 
+  const homeCrestRow = getTeamCrestByName(hTeam);
+  const awayCrestRow = getTeamCrestByName(aTeam);
+  const cardDataSource = matchCtx?.structuredProvider || twoStageMeta?.verificationRecord?.data_source || homeCrestRow?.data_source || null;
+  const cardFetchedAt = matchCtx?.fetchedAt || twoStageMeta?.verificationRecord?.fetched_at || homeCrestRow?.fetched_at || null;
+
   const card = {
     predictable: effectivePredictable,
     isCompleteCheck,
@@ -355,9 +363,15 @@ function buildPredictionCardFromVerdict(
     competition: verdict.competition || 'Global Football',
     kickoff,
     riskLevel,
+    dataSource: cardDataSource,
+    fetchedAt: cardFetchedAt,
     homeTeam: {
       name: hTeam,
       short: makeTeamShort(hTeam),
+      teamId: matchCtx?.homeTeamId || homeCrestRow?.team_id || null,
+      crestUrl: matchCtx?.homeCrestUrl || homeCrestRow?.crest_url || null,
+      crestSource: matchCtx?.homeCrestUrl ? 'provider_api' : homeCrestRow?.crest_source || 'missing',
+      crestVerified: Boolean(matchCtx?.homeCrestUrl || (homeCrestRow?.verified && homeCrestRow?.crest_url)),
       form: buildFormArray(homeHist),
       elo: verdict.elo?.homeElo,
       eloDelta5: verdict.elo?.homeDelta5,
@@ -365,6 +379,10 @@ function buildPredictionCardFromVerdict(
     awayTeam: {
       name: aTeam,
       short: makeTeamShort(aTeam),
+      teamId: matchCtx?.awayTeamId || awayCrestRow?.team_id || null,
+      crestUrl: matchCtx?.awayCrestUrl || awayCrestRow?.crest_url || null,
+      crestSource: matchCtx?.awayCrestUrl ? 'provider_api' : awayCrestRow?.crest_source || 'missing',
+      crestVerified: Boolean(matchCtx?.awayCrestUrl || (awayCrestRow?.verified && awayCrestRow?.crest_url)),
       form: buildFormArray(awayHist),
       elo: verdict.elo?.awayElo,
       eloDelta5: verdict.elo?.awayDelta5,
@@ -550,83 +568,157 @@ function formatExplicitMarketSingleOutcomeReply({
   ].join('\n');
 }
 
+function extractFixtureFromHistory(history = []) {
+  const recent = [...(Array.isArray(history) ? history : [])].reverse().slice(0, 8);
+  for (const turn of recent) {
+    const raw = String(turn?.text || turn?.content || '');
+    if (!raw) continue;
+    // Skip placeholder text from prior blocked messages
+    const match = raw.match(
+      /\b([A-Z][A-Za-z0-9'.&\- ]{1,30}?)\s+(?:vs\.?|versus)\s+([A-Z][A-Za-z0-9'.&\- ]{1,30}?)(?=\s*(?:\(|·|—|–|,|\.|!|\?|$|\n|\b(?:tonight|today|tomorrow|match|game|fixture|over|under|btts|double)\b))/i,
+    );
+    if (!match) continue;
+    const h = match[1].trim();
+    const a = match[2].trim();
+    if (/^home\s+team$/i.test(h) || /^away\s+team$/i.test(a)) continue;
+    const parsed = parseTeamsFromQuery(`${h} vs ${a}`);
+    if (parsed.homeTeam && parsed.awayTeam) {
+      return parsed;
+    }
+  }
+  return { homeTeam: '', awayTeam: '' };
+}
+
 async function handleMatchPrediction({ message, sessionId, intentResult, options = {} }) {
   const startedAt = Date.now();
   const chatLang = intentResult.language || detectZambianLanguage(message).language;
   const parsedTeams = parseTeamsFromQuery(message);
 
-  const rawHome = String(
+  let rawHome = String(
     options?.homeTeam ||
       intentResult.ambiguousFixture?.homeTeam ||
       parsedTeams.homeTeam ||
       '',
   ).trim();
-  const rawAway = String(
+  let rawAway = String(
     options?.awayTeam ||
       intentResult.ambiguousFixture?.awayTeam ||
       parsedTeams.awayTeam ||
       '',
   ).trim();
-  const homeTeam = resolveCanonicalTeamDisplayName(rawHome);
-  const awayTeam = resolveCanonicalTeamDisplayName(rawAway);
-  const competitionHint = String(
+  let competitionHint = String(
     options?.competition ||
       intentResult.ambiguousFixture?.competition ||
       '',
   ).trim();
 
-  // Strictly block predictions unless both homeTeam and awayTeam are clearly identified so all 4 checks can run
+  // Recovery 1: Resolve a single team against live or upcoming scheduled fixtures
+  if ((!rawHome || !rawAway) && message.trim().length >= 3) {
+    try {
+      const singleLookup = await resolveTeamFixtureSignal(rawHome || rawAway || message);
+      if (singleLookup?.homeTeam && singleLookup?.awayTeam) {
+        rawHome = singleLookup.homeTeam;
+        rawAway = singleLookup.awayTeam;
+        competitionHint = competitionHint || singleLookup.competition || '';
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Recovery 2: Inherit the most recent fixture from conversation history for follow-ups
+  if (!rawHome || !rawAway) {
+    const isBroadSlateRequest =
+      /\b(today'?s?|tonight'?s?|tomorrow'?s?|weekend'?s?|all)\s+(?:games?|matches?|fixtures?|slate|picks?)\b/i.test(
+        message,
+      );
+    if (!isBroadSlateRequest) {
+      const fromHistory = extractFixtureFromHistory(intentResult.history);
+      if (fromHistory.homeTeam && fromHistory.awayTeam) {
+        rawHome = fromHistory.homeTeam;
+        rawAway = fromHistory.awayTeam;
+      }
+    }
+  }
+
+  const homeTeam = resolveCanonicalTeamDisplayName(rawHome);
+  const awayTeam = resolveCanonicalTeamDisplayName(rawAway);
+
+  // Never show a scary "0/4 checks failed for Home Team vs Away Team" message when no fixture was named.
   if (!homeTeam || !awayTeam) {
-    const missingTeamReason = !homeTeam && !awayTeam
-      ? 'Missing both Home Team and Away Team (provide e.g. "Arsenal vs Chelsea")'
-      : `Missing second team for "${homeTeam || awayTeam}" (provide "Home Team vs Away Team")`;
-    const blockedSources = {
-      historical: { status: 'failed', symbol: '❌', ok: false, reason: missingTeamReason, detail: missingTeamReason },
-      webNews: { status: 'failed', symbol: '❌', ok: false, reason: missingTeamReason, detail: missingTeamReason },
-      footballApi: { status: 'failed', symbol: '❌', ok: false, reason: missingTeamReason, detail: missingTeamReason },
-      aiReasoning: { status: 'blocked', symbol: '⏸️', ok: false, reason: 'waiting for failed checks above', detail: '⏸️ BLOCKED (waiting for failed checks above)' },
-    };
-    blockedSources.aiBrain = blockedSources.aiReasoning;
-    const blockedCheckStatus = {
-      isCompleteCheck: false,
-      missingSources: ['historical', 'webNews', 'footballApi', 'aiReasoning'],
-      completedCount: 0,
-      totalChecks: 4,
-      completenessPct: 0,
-      checkedAtUtc: new Date().toISOString(),
-      checkedAtCat: formatZambiaDateTimeCAT(new Date()),
-      timezone: TIMEZONE,
-      locale: DEFAULT_LOCALE,
-      sources: blockedSources,
-    };
-    const diagnosticReport = formatIncompleteCheckMessage({
-      homeTeam: homeTeam || 'Home Team',
-      awayTeam: awayTeam || 'Away Team',
-      checkStatus: blockedCheckStatus,
-      language: chatLang,
-    });
+    const asksBroadOrMeta =
+      /\b(today'?s?|tonight'?s?|tomorrow'?s?|weekend'?s?|all|upcoming|best\s+picks?|top\s+picks?|games?|matches?|fixtures?|why|how|error|fail|failing|blocked|what\s+should)\b/i.test(
+        message,
+      );
+    if (asksBroadOrMeta) {
+      try {
+        const casualRes = await runCasualChatBrain({
+          message,
+          sessionId,
+          history: intentResult.history,
+          activeFixtures: Array.isArray(options?.activeFixtures) ? options.activeFixtures : [],
+        });
+        if (casualRes?.reply) {
+          return casualRes;
+        }
+      } catch {
+        // Fall through to helpful fixture picker message
+      }
+    }
+
+    let suggestions = [];
+    try {
+      suggestions = getScheduledUpcomingFromMemory({ limit: 4 })
+        .filter((f) => f?.home_team && f?.away_team)
+        .slice(0, 4);
+    } catch {
+      suggestions = [];
+    }
+    const suggestionBlock =
+      suggestions.length > 0
+        ? [
+            '',
+            chatLang === 'ny'
+              ? 'Masewera amene akubwera:'
+              : 'Upcoming scheduled matches you can ask for:',
+            ...suggestions.map(
+              (f) =>
+                `- **${f.home_team} vs ${f.away_team}**${f.competition ? ` (${f.competition})` : ''}${f.date ? ` · ${f.date}` : ''}`,
+            ),
+          ].join('\n')
+        : '';
+
+    const helpfulPrompt = [
+      chatLang === 'ny'
+        ? 'Chonde lembani maina a ma timu awiri kuti ndichite verification yonse 4 (mwachitsanzo: **"Arsenal vs Chelsea"**).'
+        : chatLang === 'bem'
+          ? 'Napaapata lembeni amashina ya ma timu yabili pakuti ndingacite ama check yonse 4 (nga: **"Arsenal vs Chelsea"**).'
+          : 'Tell me which two teams you want analyzed so I can run all 4 verification checks (for example: **"Arsenal vs Chelsea"** or **"Arsenal vs Chelsea — Over 2.5"**).',
+      suggestionBlock,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
     appendChatSessionTurns(sessionId, [
-      { role: 'user', text: message, intent: CHAT_INTENTS.MATCH_PREDICTION },
-      { role: 'model', text: diagnosticReport, intent: CHAT_INTENTS.MATCH_PREDICTION },
+      { role: 'user', text: message, intent: CHAT_INTENTS.CASUAL_CHAT },
+      { role: 'model', text: helpfulPrompt, intent: CHAT_INTENTS.CASUAL_CHAT },
     ]);
+
     return {
       ok: true,
       brand: APEX90_BRAND.name,
       tagline: APEX90_BRAND.tagline,
-      intent: CHAT_INTENTS.MATCH_PREDICTION,
+      intent: CHAT_INTENTS.CASUAL_CHAT,
       language: chatLang,
       timezone: TIMEZONE,
       locale: DEFAULT_LOCALE,
       currency: ZAMBIA_CURRENCY,
       sessionId,
-      reply: diagnosticReport,
-      text: diagnosticReport,
+      reply: helpfulPrompt,
+      text: helpfulPrompt,
       predictable: false,
       isCompleteCheck: false,
       completenessPct: 0,
-      checkStatus: blockedCheckStatus,
-      diagnosticReport,
-      verdictBadge: '⛔ PREDICTION BLOCKED',
       selectedOutcome: null,
       singleOutcome: null,
       topPick: null,

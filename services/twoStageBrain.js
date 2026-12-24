@@ -51,12 +51,20 @@ import {
   buildHistoricalContext,
   checkHistoricalDatabaseHealth,
   clearProviderCooldown,
+  getTeamCrestByName,
   getTeamHistoricalMatches,
+  getTeamHistoricalPropStats,
+  getMarketOddsSnapshots,
   ingestHistoricalMatches,
   isProviderCoolingDown,
   recordProviderCooldown,
   saveStage4Verdict,
+  upsertMarketOddsSnapshots,
 } from './memoryService.js';
+import {
+  buildHistoricalTeamPropBaselines,
+  normalizeTeamPropOddsSnapshots,
+} from './teamPropsService.js';
 import { buildStage3Queries } from './buildSearchQueries.js';
 import {
   buildDeterministicNyanjaSummary,
@@ -104,8 +112,8 @@ const DEFAULT_API_TIMEOUT_MS = 8000;
 const DEFAULT_NEWS_TIMEOUT_MS = 8000;
 const DEFAULT_NEWS_RETRY_BACKOFF_MS = 1500;
 const DEFAULT_AI_TIMEOUT_MS = 22000;
-const PRIMARY_AI_MODEL = 'gemini-3.5-flash-lite';
-const FALLBACK_AI_MODEL = 'gemini-helium';
+const PRIMARY_AI_MODEL = 'gemini-helium';
+const FALLBACK_AI_MODEL = 'gemini-3.5-flash-lite';
 const MIN_HISTORICAL_MATCHES_PER_TEAM = 8;
 
 function parseJsonObjectSafe(rawText) {
@@ -428,18 +436,29 @@ async function runAiBrainSynthesis({
     };
     if (modelName === 'gemini-helium') {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-    } else if (modelName === 'gemini-4-hydrogen') {
+    } else if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-4-neon') {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
 
-    const res = await Promise.race([
-      client.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config,
-      }),
-      new Promise((resolve) => setTimeout(() => resolve(timeoutToken), perCallTimeoutMs)),
-    ]);
+    const genPromise = client.models.generateContent({
+      model: modelName,
+      contents: prompt,
+      config,
+    });
+    // Prevent unhandledRejection when timeout wins the race.
+    genPromise.catch(() => {});
+
+    let timerHandle;
+    const timeoutPromise = new Promise((resolve) => {
+      timerHandle = setTimeout(() => resolve(timeoutToken), perCallTimeoutMs);
+    });
+
+    let res;
+    try {
+      res = await Promise.race([genPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timerHandle);
+    }
 
     if (res === timeoutToken) {
       const timeoutErr = new Error(`${modelName} exceeded ${perCallTimeoutMs}ms timeout`);
@@ -459,12 +478,10 @@ async function runAiBrainSynthesis({
   let activeModel = PRIMARY_AI_MODEL;
   try {
     let parsed;
-    const primaryCoolingDown = isProviderCoolingDown(PRIMARY_AI_MODEL);
-    const fallbackCoolingDown = isProviderCoolingDown(FALLBACK_AI_MODEL);
-    const orderedModels =
-      primaryCoolingDown && !fallbackCoolingDown
-        ? [FALLBACK_AI_MODEL, PRIMARY_AI_MODEL, PRIMARY_AI_MODEL]
-        : [PRIMARY_AI_MODEL, PRIMARY_AI_MODEL, FALLBACK_AI_MODEL];
+    const baseModels = Array.from(new Set([PRIMARY_AI_MODEL, FALLBACK_AI_MODEL, 'gemini-4-neon']));
+    const healthyModels = baseModels.filter((m) => !isProviderCoolingDown(m));
+    const coolingModels = baseModels.filter((m) => isProviderCoolingDown(m));
+    const orderedModels = [...healthyModels, ...coolingModels];
 
     let lastErr = null;
     for (let i = 0; i < orderedModels.length; i += 1) {
@@ -493,13 +510,19 @@ async function runAiBrainSynthesis({
             ? attemptErr.status ?? attemptErr.httpStatus ?? null
             : null;
         const msg = String(attemptErr?.message || '');
-        const isQuotaOrBlock =
+        const isTransientOverload =
+          Boolean(attemptErr?.isTimeout) ||
           status === 429 ||
           status === 403 ||
           status === 432 ||
-          /resource_exhausted|quota|rate limit/i.test(msg);
-        if (isQuotaOrBlock) {
-          recordProviderCooldown(candidateModel, { httpStatus: status, reason: msg });
+          status === 503 ||
+          status === 504 ||
+          /resource_exhausted|quota|rate limit|high demand|overloaded|unavailable|timeout/i.test(msg);
+        if (isTransientOverload) {
+          recordProviderCooldown(candidateModel, {
+            httpStatus: status ?? (attemptErr?.isTimeout ? 504 : 503),
+            reason: msg,
+          });
         }
         const isHardKeyError = status === 401 || /api_key_invalid|invalid api key/i.test(msg);
         if (isHardKeyError) {
@@ -1177,27 +1200,6 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
   const stage2MissingPlayersFinal = normalizeMissingPlayers(matchCtx);
   const stage2ImpliedOdds = extractImpliedOdds(matchCtx);
   const stage3RawFreshNotes = buildStage3FreshNotes(newsSources);
-  const resolvedStageContext = resolveStageConflicts(
-    {
-      stage2_api: {
-        lineups_confirmed: stage2LineupsConfirmed,
-        missing_players: stage2MissingPlayersFinal,
-      },
-      stage3_web_search: {
-        queries_run: queriesRun,
-        fresh_notes: stage3RawFreshNotes,
-      },
-    },
-    options?.now instanceof Date ? options.now : new Date(),
-  );
-  const stage3FreshNotes = resolvedStageContext.stage3_web_search.fresh_notes;
-  const stage3Conflicts = resolvedStageContext.stage3_web_search.conflicts_detected;
-  const stage3ForcePassReview = Boolean(resolvedStageContext.stage3_web_search.force_pass_review);
-
-  const resolvedKickoffUtc = matchCtx?.kickoffUtc || kickoffUtc || null;
-  const resolvedKickoffCatIso = resolvedKickoffUtc
-    ? formatZambiaIsoNow(resolvedKickoffUtc)
-    : `${targetDateIso}T00:00:00+02:00`;
   const homeLast5 =
     extractLast5Results(hHist).length > 0
       ? extractLast5Results(hHist)
@@ -1216,15 +1218,67 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
     !footballApiOk &&
     (/cooldown|rate limit|quota/i.test(String(footballApiReason || '')) ||
       footballApiProviderNotes.some((n) => /cooldown/i.test(String(n))));
+  const stage2ApiStatus = footballApiOk
+    ? 'CONFIRMED'
+    : apiCooldownDetected
+      ? 'COOLDOWN'
+      : 'UNVERIFIED';
+
+  const computedFixtureId = buildFixtureId({
+    competition: verdict.competition || competition,
+    kickoffDate: effectiveKickoffDate,
+    homeTeam: verdict.homeTeam,
+    awayTeam: verdict.awayTeam,
+    explicitFixtureId: fixture?.fixture_id || matchCtx?.fixtureId || null,
+  });
+  const homePropStatRows = getTeamHistoricalPropStats(verdict.homeTeam, 25);
+  const awayPropStatRows = getTeamHistoricalPropStats(verdict.awayTeam, 25);
+  const teamPropBaselines = buildHistoricalTeamPropBaselines(homePropStatRows, awayPropStatRows);
+
+  let teamPropMarkets = getMarketOddsSnapshots({ fixtureId: computedFixtureId });
+  if (teamPropMarkets.length === 0) {
+    teamPropMarkets = normalizeTeamPropOddsSnapshots({
+      fixtureId: computedFixtureId,
+      providerPayload: matchCtx?.teamPropOdds || matchCtx?.odds || null,
+      providerSource: matchCtx?.dataSource || footballApiProviderNotes[0] || 'unavailable',
+      provenance: 'Normalized during 4-stage prediction pipeline (missing lines marked LOCKED).',
+    });
+    if (computedFixtureId) {
+      upsertMarketOddsSnapshots(teamPropMarkets);
+    }
+  }
+
+  const resolvedStageContext = resolveStageConflicts(
+    {
+      stage1_historical: {
+        home_last_5: homeLast5,
+        away_last_5: awayLast5,
+        team_prop_baselines: teamPropBaselines,
+      },
+      stage2_api: {
+        status: stage2ApiStatus,
+        lineups_confirmed: stage2LineupsConfirmed,
+        missing_players: stage2MissingPlayersFinal,
+        team_prop_markets: teamPropMarkets,
+      },
+      stage3_web_search: {
+        queries_run: queriesRun,
+        fresh_notes: stage3RawFreshNotes,
+      },
+    },
+    options?.now instanceof Date ? options.now : new Date(),
+  );
+  const stage3FreshNotes = resolvedStageContext.stage3_web_search.fresh_notes;
+  const stage3Conflicts = resolvedStageContext.stage3_web_search.conflicts_detected;
+  const stage3ForcePassReview = Boolean(resolvedStageContext.stage3_web_search.force_pass_review);
+
+  const resolvedKickoffUtc = matchCtx?.kickoffUtc || kickoffUtc || null;
+  const resolvedKickoffCatIso = resolvedKickoffUtc
+    ? formatZambiaIsoNow(resolvedKickoffUtc)
+    : `${targetDateIso}T00:00:00+02:00`;
 
   const stage4MatchContext = createMatchContext({
-    fixture_id: buildFixtureId({
-      competition: verdict.competition || competition,
-      kickoffDate: effectiveKickoffDate,
-      homeTeam: verdict.homeTeam,
-      awayTeam: verdict.awayTeam,
-      explicitFixtureId: fixture?.fixture_id || matchCtx?.fixtureId || null,
-    }),
+    fixture_id: computedFixtureId,
     kickoff_cat: resolvedKickoffCatIso,
     stage1_historical: {
       home_last_5: homeLast5,
@@ -1233,17 +1287,17 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
       away_xg_avg: verdict.expectedGoals?.away ?? null,
       h2h_last_5_summary: summarizeH2HLast5(h2hMeetingsPool, verdict.homeTeam, verdict.awayTeam),
       data_cutoff: getHistoricalDataCutoff(hHist, aHist, todayCatIso),
+      team_prop_baselines: resolvedStageContext.stage1_historical?.team_prop_baselines || teamPropBaselines,
     },
     stage2_api: {
-      status: footballApiOk
-        ? 'CONFIRMED'
-        : apiCooldownDetected
-          ? 'COOLDOWN'
-          : 'UNCONFIRMED',
+      status: stage2ApiStatus,
       venue: matchCtx?.venue || matchCtx?.stadium || null,
       lineups_confirmed: stage2LineupsConfirmed,
       missing_players: stage2MissingPlayersFinal,
       implied_odds: stage2ImpliedOdds,
+      team_prop_markets: resolvedStageContext.stage2_api?.team_prop_markets || teamPropMarkets,
+      locked_team_props: resolvedStageContext.stage2_api?.locked_team_props || [],
+      eligible_team_props: resolvedStageContext.stage2_api?.eligible_team_props || [],
     },
     stage3_web_search: {
       queries_run: queriesRun,
@@ -1441,8 +1495,29 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
           calibratedCertainty: verdict.calibratedCertainty,
         });
 
+  const homeCrestLookup =
+    matchCtx?.homeCrestUrl || fixture?.homeCrestUrl || getTeamCrestByName(verdict.homeTeam)?.crest_url || null;
+  const awayCrestLookup =
+    matchCtx?.awayCrestUrl || fixture?.awayCrestUrl || getTeamCrestByName(verdict.awayTeam)?.crest_url || null;
+  const homeTeamIdLookup =
+    matchCtx?.homeTeamId || fixture?.homeTeamId || getTeamCrestByName(verdict.homeTeam)?.team_id || null;
+  const awayTeamIdLookup =
+    matchCtx?.awayTeamId || fixture?.awayTeamId || getTeamCrestByName(verdict.awayTeam)?.team_id || null;
+  const verdictDataSource =
+    matchCtx?.structuredProvider || fixture?.data_source || fixture?.provider || 'sqlite_pipeline';
+  const verdictFetchedAt =
+    matchCtx?.fetchedAt || fixture?.fetched_at || new Date().toISOString();
+
   const verificationRecord = {
     ...stage4MatchContext,
+    homeTeam: verdict.homeTeam,
+    awayTeam: verdict.awayTeam,
+    homeTeamId: homeTeamIdLookup,
+    awayTeamId: awayTeamIdLookup,
+    homeCrestUrl: homeCrestLookup,
+    awayCrestUrl: awayCrestLookup,
+    data_source: verdictDataSource,
+    fetched_at: verdictFetchedAt,
     stage4_ai_verdict: {
       decision: prelimDecision,
       confidence_band: prelimConfidenceBand,

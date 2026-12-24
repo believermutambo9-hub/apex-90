@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { Stage4VerificationRecord } from '../types/chat';
+import { TeamCrest } from './TeamCrest';
 
 interface Stage4VerdictCardProps {
   record: Stage4VerificationRecord;
@@ -142,12 +143,47 @@ export function Stage4VerdictCard({
               </>
             )}
           </div>
+          {(record.homeTeam || record.awayTeam) && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs font-semibold text-slate-900 dark:text-white">
+              <span className="inline-flex items-center gap-1.5">
+                <TeamCrest
+                  teamName={record.homeTeam || 'Home'}
+                  crestUrl={record.homeCrestUrl}
+                  size="xs"
+                  showPendingLabel={!record.homeCrestUrl}
+                />
+                <span>{record.homeTeam || 'Home'}</span>
+              </span>
+              <span className="font-mono text-[10px] font-normal text-slate-400">vs</span>
+              <span className="inline-flex items-center gap-1.5">
+                <TeamCrest
+                  teamName={record.awayTeam || 'Away'}
+                  crestUrl={record.awayCrestUrl}
+                  size="xs"
+                  showPendingLabel={!record.awayCrestUrl}
+                />
+                <span>{record.awayTeam || 'Away'}</span>
+              </span>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums">
             <span className="truncate">{record.fixture_id}</span>
             {record.kickoff_cat && (
               <>
                 <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
                 <span>{record.kickoff_cat}</span>
+              </>
+            )}
+            {record.data_source && (
+              <>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                <span>{record.data_source}</span>
+              </>
+            )}
+            {record.fetched_at && (
+              <>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                <span>{record.fetched_at.slice(0, 16).replace('T', ' ')}Z</span>
               </>
             )}
           </div>

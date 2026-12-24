@@ -15,7 +15,9 @@ import type {
   Stage4VerdictsResponse,
   Stage4VerdictStats,
 } from '../types/chat';
+import { authFetch } from '../utils/authFetch';
 import { Stage4VerdictCard } from './Stage4VerdictCard';
+import { TeamCrest } from './TeamCrest';
 
 interface Stage4VerdictsViewProps {
   active?: boolean;
@@ -99,7 +101,7 @@ export function Stage4VerdictsView({ active = true, onOpenPredict }: Stage4Verdi
     setDeletingId(fixtureId);
     setError(null);
     try {
-      const res = await fetch(`/api/verdicts/${encodeURIComponent(fixtureId)}`, {
+      const res = await authFetch(`/api/verdicts/${encodeURIComponent(fixtureId)}`, {
         method: 'DELETE',
       });
       if (!res.ok) {
@@ -344,6 +346,29 @@ export function Stage4VerdictsView({ active = true, onOpenPredict }: Stage4Verdi
                         </>
                       )}
                     </div>
+                    {(item.record?.homeTeam || item.record?.awayTeam) && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
+                        <span className="inline-flex items-center gap-1.5">
+                          <TeamCrest
+                            teamName={item.record.homeTeam || 'Home'}
+                            crestUrl={item.record.homeCrestUrl}
+                            size="xs"
+                            showPendingLabel={false}
+                          />
+                          <span>{item.record.homeTeam || 'Home'}</span>
+                        </span>
+                        <span className="font-mono text-[10px] font-normal text-slate-400">vs</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <TeamCrest
+                            teamName={item.record.awayTeam || 'Away'}
+                            crestUrl={item.record.awayCrestUrl}
+                            size="xs"
+                            showPendingLabel={false}
+                          />
+                          <span>{item.record.awayTeam || 'Away'}</span>
+                        </span>
+                      </div>
+                    )}
                     <div className="flex flex-wrap items-center gap-x-2 font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums">
                       <span className="font-semibold break-all">{item.fixture_id}</span>
                       {item.kickoff_cat && (
@@ -351,6 +376,14 @@ export function Stage4VerdictsView({ active = true, onOpenPredict }: Stage4Verdi
                           <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">
                             {item.kickoff_cat}
+                          </span>
+                        </>
+                      )}
+                      {item.record?.data_source && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {item.record.data_source}
                           </span>
                         </>
                       )}

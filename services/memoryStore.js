@@ -87,6 +87,7 @@ export function ensureLongTermMemorySchema() {
         confidence REAL DEFAULT 0.85,
         source_ref TEXT DEFAULT 'chat',
         is_pinned INTEGER DEFAULT 0,
+        owner_uid TEXT DEFAULT '',
         created_at_cat TEXT NOT NULL,
         updated_at_cat TEXT NOT NULL,
         expires_at_cat TEXT
@@ -109,11 +110,15 @@ export function ensureLongTermMemorySchema() {
         ON conversation_turns(session_id, id DESC);
     `);
 
-    // Safe migration check for pre-existing DBs missing `is_pinned`
+    // Safe migration checks for pre-existing DBs
     const cols = db.prepare(`PRAGMA table_info(agent_memories)`).all();
     const hasPinned = cols.some((c) => c.name === 'is_pinned');
     if (!hasPinned) {
       db.exec(`ALTER TABLE agent_memories ADD COLUMN is_pinned INTEGER DEFAULT 0`);
+    }
+    const hasOwnerUid = cols.some((c) => c.name === 'owner_uid');
+    if (!hasOwnerUid) {
+      db.exec(`ALTER TABLE agent_memories ADD COLUMN owner_uid TEXT DEFAULT ''`);
     }
 
     schemaEnsured = true;
@@ -170,6 +175,7 @@ export function listAgentMemories({
   q = '',
   pinned = '',
   limit = 200,
+  ownerUid = '',
 } = {}) {
   const db = ensureLongTermMemorySchema();
   if (!db) {
@@ -186,6 +192,12 @@ export function listAgentMemories({
 
   const clauses = [];
   const params = [];
+
+  const cleanOwner = String(ownerUid || '').trim();
+  if (cleanOwner) {
+    clauses.push(`COALESCE(owner_uid, '') = ?`);
+    params.push(cleanOwner);
+  }
 
   const cleanType = String(type || '').trim().toLowerCase();
   if (cleanType && cleanType !== 'all' && AGENT_MEMORY_TYPES.includes(cleanType)) {
@@ -212,7 +224,8 @@ export function listAgentMemories({
   const rows = db
     .prepare(
       `SELECT id, memory_type, subject_key, content, confidence, source_ref,
-              COALESCE(is_pinned, 0) AS is_pinned, created_at_cat, updated_at_cat, expires_at_cat
+              COALESCE(is_pinned, 0) AS is_pinned, COALESCE(owner_uid, '') AS owner_uid,
+              created_at_cat, updated_at_cat, expires_at_cat
        FROM agent_memories
        ${whereSql}
        ORDER BY COALESCE(is_pinned, 0) DESC, updated_at_cat DESC, id DESC
@@ -220,13 +233,22 @@ export function listAgentMemories({
     )
     .all(...params, safeLimit);
 
-  const counts = db
-    .prepare(
-      `SELECT COUNT(*) AS totalCount,
-              SUM(CASE WHEN COALESCE(is_pinned, 0) = 1 THEN 1 ELSE 0 END) AS pinnedCount
-       FROM agent_memories`,
-    )
-    .get();
+  const counts = cleanOwner
+    ? db
+        .prepare(
+          `SELECT COUNT(*) AS totalCount,
+                  SUM(CASE WHEN COALESCE(is_pinned, 0) = 1 THEN 1 ELSE 0 END) AS pinnedCount
+           FROM agent_memories
+           WHERE COALESCE(owner_uid, '') = ?`,
+        )
+        .get(cleanOwner)
+    : db
+        .prepare(
+          `SELECT COUNT(*) AS totalCount,
+                  SUM(CASE WHEN COALESCE(is_pinned, 0) = 1 THEN 1 ELSE 0 END) AS pinnedCount
+           FROM agent_memories`,
+        )
+        .get();
 
   const totalCount = Number(counts?.totalCount || 0);
   const pinnedCount = Number(counts?.pinnedCount || 0);
@@ -252,6 +274,7 @@ export function upsertAgentMemory({
   source_ref = 'chat',
   is_pinned = false,
   expires_at_cat = null,
+  owner_uid = '',
 } = {}) {
   const db = ensureLongTermMemorySchema();
   if (!db) {
@@ -312,14 +335,15 @@ export function upsertAgentMemory({
     };
   }
 
+  const cleanOwnerUid = String(owner_uid || '').trim();
   const insertInfo = db
     .prepare(
       `INSERT INTO agent_memories (
          memory_type, subject_key, content, confidence, source_ref,
-         is_pinned, created_at_cat, updated_at_cat, expires_at_cat
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         is_pinned, owner_uid, created_at_cat, updated_at_cat, expires_at_cat
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(normType, normKey, cleanContent, numConf, normSource, pinnedInt, nowCat, nowCat, normExpires);
+    .run(normType, normKey, cleanContent, numConf, normSource, pinnedInt, cleanOwnerUid, nowCat, nowCat, normExpires);
 
   const createdRow = db
     .prepare(`SELECT * FROM agent_memories WHERE id = ?`)
@@ -342,10 +366,11 @@ export function createManualAgentMemory(payload = {}) {
     source_ref: 'manual_ui',
     is_pinned: Boolean(payload.is_pinned),
     expires_at_cat: null,
+    owner_uid: payload.owner_uid || '',
   });
 }
 
-export function setAgentMemoryPinned(id, isPinned) {
+export function setAgentMemoryPinned(id, isPinned, { ownerUid = '', isAdmin = false } = {}) {
   const db = ensureLongTermMemorySchema();
   if (!db) return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
 
@@ -354,9 +379,12 @@ export function setAgentMemoryPinned(id, isPinned) {
     return { ok: false, statusCode: 400, error: 'Valid numeric memory id is required.' };
   }
 
-  const existing = db.prepare(`SELECT id FROM agent_memories WHERE id = ?`).get(numId);
+  const existing = db.prepare(`SELECT id, COALESCE(owner_uid, '') AS owner_uid FROM agent_memories WHERE id = ?`).get(numId);
   if (!existing) {
     return { ok: false, statusCode: 404, error: `Memory #${numId} not found.` };
+  }
+  if (!isAdmin && existing.owner_uid !== String(ownerUid || '').trim()) {
+    return { ok: false, statusCode: 403, error: 'Forbidden: You do not own this memory note.' };
   }
 
   const pinnedInt = isPinned ? 1 : 0;
@@ -378,13 +406,21 @@ export function setAgentMemoryPinned(id, isPinned) {
   };
 }
 
-export function deleteAgentMemoryById(id) {
+export function deleteAgentMemoryById(id, { ownerUid = '', isAdmin = false } = {}) {
   const db = ensureLongTermMemorySchema();
   if (!db) return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
 
   const numId = Number.parseInt(String(id), 10);
   if (!Number.isInteger(numId) || numId <= 0) {
     return { ok: false, statusCode: 400, error: 'Valid numeric memory id is required.' };
+  }
+
+  const existing = db.prepare(`SELECT id, COALESCE(owner_uid, '') AS owner_uid FROM agent_memories WHERE id = ?`).get(numId);
+  if (!existing) {
+    return { ok: false, statusCode: 404, error: `Memory #${numId} not found.` };
+  }
+  if (!isAdmin && existing.owner_uid !== String(ownerUid || '').trim()) {
+    return { ok: false, statusCode: 403, error: 'Forbidden: You do not own this memory note.' };
   }
 
   const info = db.prepare(`DELETE FROM agent_memories WHERE id = ?`).run(numId);

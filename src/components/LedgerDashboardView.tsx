@@ -18,6 +18,7 @@ import type {
   ResearchMemorySummaryResponse,
 } from '../types/chat';
 import { PredictionCard } from './PredictionCard';
+import { authFetch } from '../utils/authFetch';
 import { loadLedgerCache, saveLedgerCache } from '../utils/offlineStorage';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
 
@@ -81,7 +82,7 @@ export function LedgerDashboardView() {
   async function handleGradeResearchClaim(cacheKey: string, wasAccurate: boolean) {
     setGradingMemoryKey(cacheKey);
     try {
-      const res = await fetch('/api/research/outcome', {
+      const res = await authFetch('/api/research/outcome', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -103,7 +104,7 @@ export function LedgerDashboardView() {
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/engine/sync', {
+      const res = await authFetch('/api/engine/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ includeCompletedBackfill: false }),
@@ -128,7 +129,7 @@ export function LedgerDashboardView() {
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/engine/grade', { method: 'POST' });
+      const res = await authFetch('/api/engine/grade', { method: 'POST' });
       const json = (await res.json()) as EngineLedgerResponse;
       if (!res.ok) {
         throw new Error('Failed to grade completed matches.');

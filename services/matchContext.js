@@ -92,6 +92,10 @@ export function createMatchContext({
           : null,
       h2h_last_5_summary: String(stage1_historical.h2h_last_5_summary || 'No recorded H2H meetings'),
       data_cutoff: stage1_historical.data_cutoff ? String(stage1_historical.data_cutoff) : null,
+      team_prop_baselines:
+        stage1_historical.team_prop_baselines && typeof stage1_historical.team_prop_baselines === 'object'
+          ? stage1_historical.team_prop_baselines
+          : {},
     },
     stage2_api: {
       status: String(stage2_api.status || 'UNCONFIRMED'),
@@ -99,6 +103,9 @@ export function createMatchContext({
       lineups_confirmed: Boolean(stage2_api.lineups_confirmed),
       missing_players: Array.isArray(stage2_api.missing_players) ? stage2_api.missing_players : [],
       implied_odds: stage2_api.implied_odds ?? null,
+      team_prop_markets: Array.isArray(stage2_api.team_prop_markets) ? stage2_api.team_prop_markets : [],
+      locked_team_props: Array.isArray(stage2_api.locked_team_props) ? stage2_api.locked_team_props : [],
+      eligible_team_props: Array.isArray(stage2_api.eligible_team_props) ? stage2_api.eligible_team_props : [],
     },
     stage3_web_search: {
       queries_run: Array.isArray(stage3_web_search.queries_run) ? stage3_web_search.queries_run : [],
@@ -281,10 +288,16 @@ export function buildStage3FreshNotes(newsSources = []) {
   const notes = [];
   for (const src of Array.isArray(newsSources) ? newsSources : []) {
     const url = String(src?.url || '').trim();
-    const claim = String(src?.snippet || src?.content || src?.title || '')
+    const rawClaim = String(src?.snippet || src?.content || src?.title || '')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 260);
+    const claim = rawClaim || String(src?.title || '').replace(/\s+/g, ' ').trim().slice(0, 260);
     if (!claim) continue;
     const dedupeKey = url ? url.toLowerCase() : claim.toLowerCase();
     if (seen.has(dedupeKey)) continue;

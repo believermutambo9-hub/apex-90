@@ -27,6 +27,7 @@ import {
   listZmwSlipsAndSummary,
   manualSettleZmwSlip,
 } from '../services/zmwSlipStore.js';
+import { isAdminUser, requireAdmin, requireAuth } from '../src/middleware/auth.ts';
 import { TIMEZONE } from '../services/zambiaTime.js';
 
 const MAX_HISTORY_UPLOAD_BYTES = 15 * 1024 * 1024;
@@ -122,6 +123,7 @@ export function createArchiveRouter() {
    */
   router.post(
     '/import-history',
+    requireAdmin,
     (req, res, next) => {
       if (req.is('multipart/form-data')) {
         return express.raw({ type: 'multipart/form-data', limit: '16mb' })(req, res, (err) => {
@@ -270,7 +272,7 @@ export function createArchiveRouter() {
    * POST /api/archive/settle
    * Triggers a quota-safe manual settlement cycle protected by the in-process `isRunning` mutex.
    */
-  router.post('/settle', async (req, res) => {
+  router.post('/settle', requireAdmin, async (req, res) => {
     try {
       ensureMemoryReady();
       const preStatus = getSettlementSchedulerStatus();
@@ -324,7 +326,7 @@ export function createArchiveRouter() {
    * POST /api/archive/settle/:id/manual
    * Manually marks a PENDING or UNSUPPORTED_AUTO prediction as WON, LOST, or VOID.
    */
-  router.post('/settle/:id/manual', (req, res) => {
+  router.post('/settle/:id/manual', requireAdmin, (req, res) => {
     try {
       ensureMemoryReady();
       const { status, actualFtScore, settlementNote } = req.body ?? {};
@@ -401,12 +403,13 @@ export function createArchiveRouter() {
    * GET /api/archive/zmw-slips
    * Lists tracked ZMW bet slips along with bankroll & ROI summary.
    */
-  router.get('/zmw-slips', (req, res) => {
+  router.get('/zmw-slips', requireAuth, (req, res) => {
     try {
       ensureMemoryReady();
       const status = typeof req.query?.status === 'string' ? req.query.status.trim() : '';
       const limit = req.query?.limit ? Number(req.query.limit) : 40;
-      const result = listZmwSlipsAndSummary({ status, limit });
+      const ownerUid = isAdminUser(req.user) ? '' : String(req.user?.uid || '');
+      const result = listZmwSlipsAndSummary({ status, limit, ownerUid });
       return res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to list ZMW slips.';
@@ -417,20 +420,21 @@ export function createArchiveRouter() {
 
   /**
    * POST /api/archive/zmw-slips
-   * Saves a staged ZMW bet slip with per-leg odds & stake.
+   * Saves a staged ZMW bet slip owned by the authenticated user.
    */
-  router.post('/zmw-slips', (req, res) => {
+  router.post('/zmw-slips', requireAuth, (req, res) => {
     try {
       ensureMemoryReady();
       const { title, slipType, stakeZmw, legs, sourceType } = req.body ?? {};
-      const created = createZmwSlip({ title, slipType, stakeZmw, legs, sourceType });
+      const ownerUid = String(req.user?.uid || '');
+      const created = createZmwSlip({ title, slipType, stakeZmw, legs, sourceType, ownerUid });
       if (!created.ok) {
         return res.status(created.statusCode || 400).json({
           ok: false,
           error: created.error || 'Failed to save ZMW slip.',
         });
       }
-      const list = listZmwSlipsAndSummary();
+      const list = listZmwSlipsAndSummary({ ownerUid: isAdminUser(req.user) ? '' : ownerUid });
       return res.json({
         ok: true,
         slip: created.slip,
@@ -447,18 +451,20 @@ export function createArchiveRouter() {
   /**
    * POST /api/archive/zmw-slips/:id/settle
    */
-  router.post('/zmw-slips/:id/settle', (req, res) => {
+  router.post('/zmw-slips/:id/settle', requireAuth, (req, res) => {
     try {
       ensureMemoryReady();
       const { status } = req.body ?? {};
-      const outcome = manualSettleZmwSlip(req.params.id, { status });
+      const ownerUid = String(req.user?.uid || '');
+      const isAdmin = isAdminUser(req.user);
+      const outcome = manualSettleZmwSlip(req.params.id, { status, ownerUid, isAdmin });
       if (!outcome.ok) {
         return res.status(outcome.statusCode || 400).json({
           ok: false,
           error: outcome.error || 'Invalid ZMW slip settlement request.',
         });
       }
-      const list = listZmwSlipsAndSummary();
+      const list = listZmwSlipsAndSummary({ ownerUid: isAdmin ? '' : ownerUid });
       return res.json({
         ok: true,
         slip: outcome.slip,
@@ -475,17 +481,19 @@ export function createArchiveRouter() {
   /**
    * DELETE /api/archive/zmw-slips/:id
    */
-  router.delete('/zmw-slips/:id', (req, res) => {
+  router.delete('/zmw-slips/:id', requireAuth, (req, res) => {
     try {
       ensureMemoryReady();
-      const outcome = deleteZmwSlip(req.params.id);
+      const ownerUid = String(req.user?.uid || '');
+      const isAdmin = isAdminUser(req.user);
+      const outcome = deleteZmwSlip(req.params.id, { ownerUid, isAdmin });
       if (!outcome.ok) {
         return res.status(outcome.statusCode || 400).json({
           ok: false,
           error: outcome.error || 'Failed to delete ZMW slip.',
         });
       }
-      const list = listZmwSlipsAndSummary();
+      const list = listZmwSlipsAndSummary({ ownerUid: isAdmin ? '' : ownerUid });
       return res.json({
         ok: true,
         summary: list.summary,

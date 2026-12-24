@@ -19,6 +19,9 @@ import type {
   CortexisStatusResponse,
 } from '../types/chat';
 
+import { auth } from '../lib/firebase';
+import { authFetch } from '../utils/authFetch';
+
 type BrainPanelTab = 'orchestrator' | 'memory' | 'oracle' | 'tools';
 
 interface ApprovalItem {
@@ -93,26 +96,27 @@ export function CortexisBrainView() {
   const loadAll = useCallback(async () => {
     setLoadingStatus(true);
     try {
+      const isSignedIn = Boolean(auth?.currentUser);
       const [statusRes, memRes, fcRes, appRes] = await Promise.all([
         fetch('/api/brain/status'),
-        fetch('/api/brain/memory'),
-        fetch('/api/brain/forecasts'),
-        fetch('/api/brain/approvals'),
+        isSignedIn ? authFetch('/api/brain/memory') : Promise.resolve(null),
+        isSignedIn ? authFetch('/api/brain/forecasts') : Promise.resolve(null),
+        isSignedIn ? authFetch('/api/brain/approvals') : Promise.resolve(null),
       ]);
 
       if (statusRes.ok) {
         setStatus((await statusRes.json()) as CortexisStatusResponse);
       }
-      if (memRes.ok) {
+      if (memRes && memRes.ok) {
         const m = await memRes.json();
         setMemories(Array.isArray(m.memories) ? m.memories : []);
       }
-      if (fcRes.ok) {
+      if (fcRes && fcRes.ok) {
         const f = await fcRes.json();
         setForecasts(Array.isArray(f.forecasts) ? f.forecasts : []);
         setCalibration(f.calibration || null);
       }
-      if (appRes.ok) {
+      if (appRes && appRes.ok) {
         const a = await appRes.json();
         setApprovals(Array.isArray(a.approvals) ? a.approvals : []);
       }
@@ -165,7 +169,7 @@ export function CortexisBrainView() {
     if (!memContent.trim() || savingMem) return;
     setSavingMem(true);
     try {
-      const res = await fetch('/api/brain/memory', {
+      const res = await authFetch('/api/brain/memory', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -184,7 +188,7 @@ export function CortexisBrainView() {
   }
 
   async function handleDeleteMemory(id: string) {
-    await fetch(`/api/brain/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await authFetch(`/api/brain/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await loadAll();
   }
 
@@ -196,7 +200,7 @@ export function CortexisBrainView() {
         .split(/[\s,]+/)
         .map((s) => Number(s.trim()))
         .filter((n) => Number.isFinite(n));
-      await fetch('/api/brain/forecasts', {
+      await authFetch('/api/brain/forecasts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -213,7 +217,7 @@ export function CortexisBrainView() {
   }
 
   async function handleResolveForecast(forecastId: string, actualOccurred: boolean) {
-    await fetch('/api/brain/forecasts/resolve', {
+    await authFetch('/api/brain/forecasts/resolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ forecastId, actualOccurred }),
@@ -222,7 +226,7 @@ export function CortexisBrainView() {
   }
 
   async function handleResolveApproval(id: string, decision: 'approve' | 'reject') {
-    await fetch(`/api/brain/approvals/${encodeURIComponent(id)}/resolve`, {
+    await authFetch(`/api/brain/approvals/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision }),

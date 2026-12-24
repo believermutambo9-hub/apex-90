@@ -21,6 +21,7 @@ import type {
   HistoricalImportResult,
   LeagueHistoryCoverageResponse,
 } from '../types/chat';
+import { authFetch } from '../utils/authFetch';
 import { loadCoverageCache, saveCoverageCache } from '../utils/offlineStorage';
 
 interface HistoricalCoveragePanelProps {
@@ -156,7 +157,7 @@ export function HistoricalCoveragePanel({ active }: HistoricalCoveragePanelProps
         formData.append('seasonOverride', seasonOverride.trim());
       }
 
-      const res = await fetch('/api/archive/import-history', {
+      const res = await authFetch('/api/archive/import-history', {
         method: 'POST',
         body: formData,
       });

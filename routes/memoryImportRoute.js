@@ -9,11 +9,12 @@
 import express from 'express';
 import { logger } from '../services/logger.js';
 import { ensureMemoryReady, importMatchRecords } from '../services/memoryService.js';
+import { requireAdmin } from '../src/middleware/auth.ts';
 
 export function createMemoryImportRouter() {
   const router = express.Router();
 
-  router.post('/import', (req, res) => {
+  router.post('/import', requireAdmin, (req, res) => {
     try {
       ensureMemoryReady();
 

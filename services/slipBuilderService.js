@@ -36,16 +36,25 @@ import { APEX90_BRAND, logger } from './logger.js';
 import {
   ALL_MARKETS,
   MARKET_CATEGORIES,
+  TEAMS_PROPS_GROUP,
+  TEAMS_PROPS_MARKETS,
   evaluateCatalogMarket,
   getMarketByIdOrName,
+  getTeamPropMarketByKey,
 } from './marketCatalog.js';
 import {
   buildCanonicalMatchId,
+  getMarketOddsSnapshots,
   getScheduledUpcomingFromMemory,
+  getTeamHistoricalPropStats,
   logPredictionToMemory,
   normalizeTeamKey,
   teamsMatch,
 } from './memoryService.js';
+import {
+  buildHistoricalTeamPropBaselines,
+  evaluateTeamPropSlipsGate,
+} from './teamPropsService.js';
 import { runPacedBatch, sleepMs } from './providerPacer.js';
 import { searchWeb } from './webSearchService.js';
 import {
@@ -100,6 +109,8 @@ const VALID_MARKET_MODES = new Set([
   'corners_cards',
   'corners',
   'cards',
+  'teams_props',
+  'TEAMS_PROPS',
   ...CATALOG_CATEGORY_IDS,
 ]);
 
@@ -136,7 +147,9 @@ function computePoissonGrid(lambdaHome, lambdaAway) {
 
 export function normalizeSlipMarketMode(raw) {
   const clean = String(raw || 'safest_overall').trim().toLowerCase();
+  if (clean === 'teams_props' || clean === 'team_props' || clean === 'teams') return 'teams_props';
   if (VALID_MARKET_MODES.has(clean)) return clean;
+  if (clean.includes('team') && clean.includes('prop')) return 'teams_props';
   if (clean.includes('player')) return 'player_props';
   if (clean.includes('shot') || clean.includes('tackle') || clean.includes('foul')) return 'shots_tackles_fouls';
   if (clean.includes('throw') || clean.includes('offside') || clean.includes('goal kick') || clean.includes('post')) return 'corners_set_pieces';
@@ -1077,6 +1090,125 @@ export async function generateHighConfidenceSlip({
   const effectiveSlipCertainty = MIN_PREDICTABLE_CERTAINTY;
   const maxPerLeague = requestedSize >= 8 ? 3 : 2;
 
+  // Dedicated TEAMS_PROPS slip mode: strictly enforces unlocked live odds + real historical baselines.
+  // Keeps existing goals/DC slip generator completely untouched.
+  if (normalizedMode === 'teams_props') {
+    const propLegs = [];
+    let lockedLinesSkipped = 0;
+
+    for (const fix of upcomingCandidates) {
+      if (propLegs.length >= requestedSize) break;
+      const fixId = fix.fixture_id || fix.id || buildCanonicalMatchId(fix.homeTeam, fix.awayTeam, fix.utcDate);
+      const snapshots = getMarketOddsSnapshots({ fixtureId: String(fixId || '') });
+      if (snapshots.length === 0) {
+        lockedLinesSkipped += TEAMS_PROPS_MARKETS.length;
+        continue;
+      }
+      const homeStats = getTeamHistoricalPropStats(fix.homeTeam, 25);
+      const awayStats = getTeamHistoricalPropStats(fix.awayTeam, 25);
+      const baselines = buildHistoricalTeamPropBaselines(homeStats, awayStats);
+      const { eligibleTeamProps, lockedTeamProps } = evaluateTeamPropSlipsGate({
+        teamPropMarkets: snapshots,
+        teamPropBaselines: baselines,
+      });
+      lockedLinesSkipped += lockedTeamProps.length;
+
+      if (eligibleTeamProps.length === 0) continue;
+
+      // Pick at most one highest-edge eligible unlocked team-prop line per fixture
+      const ranked = eligibleTeamProps
+        .map((prop) => {
+          const spec = getTeamPropMarketByKey(prop.market_key);
+          const diff = prop.line_value !== null ? prop.baseline_value - prop.line_value : 0;
+          const pickSide = diff >= 0 ? 'Over' : 'Under';
+          const odd = pickSide === 'Over' ? prop.over_odds : prop.under_odds;
+          return {
+            prop,
+            spec,
+            pickSide,
+            odd,
+            edge: Math.abs(diff),
+          };
+        })
+        .sort((a, b) => b.edge - a.edge);
+
+      const best = ranked[0];
+      if (!best || !best.spec || best.odd === null) continue;
+      const impliedProb = clamp(Math.round((1 / best.odd) * 100), 1, 99);
+      if (impliedProb < effectiveMinHitRate) continue;
+
+      propLegs.push({
+        legNumber: propLegs.length + 1,
+        matchId: String(fixId),
+        match: `${fix.homeTeam} vs ${fix.awayTeam}`,
+        homeTeam: fix.homeTeam,
+        awayTeam: fix.awayTeam,
+        competition: fix.competition || 'Football',
+        kickoffUtc: fix.utcDate,
+        kickoffCat: formatZambiaDateTimeCAT(fix.utcDate),
+        marketGroup: TEAMS_PROPS_GROUP,
+        marketKey: best.prop.market_key,
+        market: best.spec.shortName || best.spec.name,
+        selection:
+          best.prop.line_value !== null
+            ? `${best.pickSide} ${best.prop.line_value}`
+            : best.spec.shortName,
+        empiricalHitRate: impliedProb,
+        fairOdds: best.odd,
+        baselineValue: best.prop.baseline_value,
+        certaintyScore: 76,
+        providerSource: best.prop.provider_source,
+        slipEligibility: 'ELIGIBLE',
+      });
+    }
+
+    const avgHit =
+      propLegs.length > 0
+        ? Number((propLegs.reduce((s, l) => s + l.empiricalHitRate, 0) / propLegs.length).toFixed(1))
+        : 0;
+    const combinedFairOdds =
+      propLegs.length > 0
+        ? Number(propLegs.reduce((p, l) => p * Math.max(1.01, l.fairOdds || 1.01), 1).toFixed(2))
+        : 0;
+    const combinedProb =
+      combinedFairOdds > 0 ? Number(((1 / combinedFairOdds) * 100).toFixed(2)) : 0;
+
+    const slipId = `A90-TP-${crypto.createHash('sha1').update(`${targetDate}:${requestedSize}:TEAMS_PROPS:${propLegs.map((l) => l.matchId).join('|')}`).digest('hex').slice(0, 6).toUpperCase()}`;
+    const payload = {
+      brand: APEX90_BRAND,
+      slipId,
+      targetDate,
+      generatedAtCat: formatZambiaDateTimeCAT(new Date().toISOString()),
+      dailyWindow: { date: targetDate, timezone: 'Africa/Lusaka (CAT / UTC+2)' },
+      marketMode: 'teams_props',
+      marketGroup: TEAMS_PROPS_GROUP,
+      targetMarket: resolvedTargetSpec?.name || 'TEAMS_PROPS (27 Markets)',
+      targetMarketCategory: 'Teams Props (27)',
+      unavailableNotice:
+        propLegs.length === 0
+          ? 'PASS / LOCKED — No unlocked TEAMS_PROPS lines with verified historical baselines are available right now.'
+          : null,
+      minHitRate: effectiveMinHitRate,
+      requestedSize,
+      qualifiedCount: propLegs.length,
+      lockedLinesSkipped,
+      evaluatedCandidates: upcomingCandidates.length,
+      averageLegHitRate: avgHit,
+      combinedEmpiricalProbability: combinedProb,
+      combinedFairOdds,
+      shortfallNote:
+        propLegs.length < requestedSize
+          ? `PASS / LOCKED gate kept ${propLegs.length}/${requestedSize} TEAMS_PROPS legs (${lockedLinesSkipped} locked or missing-baseline lines blocked from auto-publishing).`
+          : null,
+      archivedLegsCount: 0,
+      legs: propLegs,
+      sources: combinedSources.slice(0, 12),
+      cached: false,
+    };
+    slipCache.set(cacheKey, { createdAt: Date.now(), payload });
+    return payload;
+  }
+
   // 2. First pass: concurrent historical + empirical evaluation across all discovered candidates
   const firstPassSettled = await Promise.allSettled(
     upcomingCandidates.map(async (fix) => {
@@ -1608,4 +1740,69 @@ export function formatSlipAsMarkdown(slip, language = 'en-ZM') {
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+/**
+ * Formats an Apex 90 slip (standard goals/DC or TEAMS_PROPS) for clean WhatsApp sharing.
+ * Explicitly labels locked/unverified TEAMS_PROPS slips as PASS / LOCKED.
+ */
+export function formatSlipForWhatsApp(slip, language = 'en-ZM') {
+  if (!slip || !Array.isArray(slip.legs)) {
+    return 'APEX 90: Unable to generate WhatsApp slip right now.';
+  }
+
+  const isTeamsProps =
+    slip.marketGroup === TEAMS_PROPS_GROUP ||
+    String(slip.marketMode || '').toLowerCase() === 'teams_props';
+  const windowLabel = `${slip.targetDate || formatZambiaDate()} (CAT · Africa/Lusaka)`;
+  const titleLine = isTeamsProps
+    ? `*APEX 90 ⚡ TEAMS PROPS SLIP* (${slip.slipId})`
+    : `*APEX 90 ⚡ ${slip.requestedSize}-GAME SLIP* (${slip.slipId})`;
+
+  const lines = [
+    titleLine,
+    `Window: ${windowLabel}`,
+    `Mode: ${isTeamsProps ? 'TEAMS_PROPS (27 Markets)' : slip.marketMode}`,
+  ];
+
+  if (language === 'ny') {
+    lines.push('Masewera oyenera okha okha — palibe zongokambira:');
+  } else if (language === 'bem') {
+    lines.push('Ama game ayali bwino fye — tapali ifya kulinganya:');
+  }
+
+  if (slip.legs.length === 0) {
+    lines.push('');
+    lines.push(
+      isTeamsProps
+        ? 'Status: *PASS / LOCKED*'
+        : 'Status: *PASS / NO QUALIFIED LEGS*',
+    );
+    lines.push(
+      slip.shortfallNote ||
+        slip.unavailableNotice ||
+        'No verified fixtures passed the Zero Guesses Gate.',
+    );
+    return lines.join('\n');
+  }
+
+  lines.push('');
+  for (const leg of slip.legs) {
+    const ko = leg.kickoffCat || formatZambiaDateTimeCAT(leg.kickoffUtc);
+    const eligibilityTag = leg.slipEligibility === 'PASS / LOCKED' ? ' [PASS / LOCKED]' : '';
+    const oddsTag = leg.fairOdds ? ` @ ${Number(leg.fairOdds).toFixed(2)}` : '';
+    lines.push(
+      `${leg.legNumber}. *${leg.match}* (${ko})\n   ${leg.market}: *${leg.selection}*${oddsTag} (${leg.empiricalHitRate}%)${eligibilityTag}`,
+    );
+  }
+
+  lines.push('');
+  lines.push(
+    `Qualified: ${slip.qualifiedCount}/${slip.requestedSize} | Avg Hit: ${slip.averageLegHitRate}% | Fair Odds: ${slip.combinedFairOdds || '-'}`,
+  );
+  if (slip.shortfallNote) {
+    lines.push(`Note: ${slip.shortfallNote}`);
+  }
+  lines.push('_Apex 90 — Pure Evidence. Zero Guesses._');
+  return lines.join('\n');
 }

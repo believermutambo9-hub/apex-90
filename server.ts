@@ -35,7 +35,7 @@ import {
   runCortexisTask,
   storeCortexisMemory,
 } from './services/cortexisBridge.ts';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { isAdminUser, requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   deleteSavedPredictionForUid,
   getOrCreateUser,
@@ -64,14 +64,28 @@ import {
   closeMemoryDb,
   deleteStage4Verdict,
   ensureMemoryReady,
+  getFixtureSnapshotById,
   getLatestSlipsStatus,
+  getMarketOddsSnapshots,
   getMemoryStats,
   getResultsSummaryByDate,
   getStage4Verdict,
   getStage4VerdictStats,
+  getTeamHistoricalPropStats,
   ingestHistoricalMatches,
+  listFixturesSnapshot,
   listStage4Verdicts,
+  upsertMarketOddsSnapshots,
 } from './services/memoryService.js';
+import {
+  buildHistoricalTeamPropBaselines,
+  groupTeamPropSnapshotsByMarket,
+  normalizeTeamPropOddsSnapshots,
+} from './services/teamPropsService.js';
+import {
+  TEAMS_PROPS_GROUP,
+  TEAMS_PROPS_MARKETS,
+} from './services/marketCatalog.js';
 import {
   buildPredictionPayloadFromTwoStage,
   getBrainDiagnostics,
@@ -499,7 +513,7 @@ async function startServer() {
    * DELETE /api/verdicts/:fixtureId
    * Removes a saved 4-stage verdict record from local SQLite storage.
    */
-  app.delete('/api/verdicts/:fixtureId', (req: Request, res: Response) => {
+  app.delete('/api/verdicts/:fixtureId', requireAdmin, (req: Request, res: Response) => {
     try {
       const fixtureId = String(req.params.fixtureId || '').trim().toLowerCase();
       if (!fixtureId || fixtureId.length > 180 || !/^[a-z0-9_.-]+$/.test(fixtureId)) {
@@ -1679,7 +1693,7 @@ async function startServer() {
    * Runs incremental historical/upcoming web & API ingestion with sync_state checkpoints
    * and triggers post-match grading.
    */
-  app.post('/api/engine/sync', async (req: Request, res: Response) => {
+  app.post('/api/engine/sync', requireAdmin, async (req: Request, res: Response) => {
     try {
       const { competitions, includeCompletedBackfill } = req.body ?? {};
       const sync = await runIncrementalIngestionSync({
@@ -1704,7 +1718,7 @@ async function startServer() {
    * POST /api/engine/grade
    * Runs post-match grading against completed matches in PostgreSQL.
    */
-  app.post('/api/engine/grade', async (_req: Request, res: Response) => {
+  app.post('/api/engine/grade', requireAdmin, async (_req: Request, res: Response) => {
     try {
       const grading = await gradeFinishedPredictions();
       const dashboard = await getLedgerDashboardSummary();
@@ -1752,6 +1766,244 @@ async function startServer() {
       logger.error('GET /api/football/upcoming failed', extractPgErrorMessage(err));
       return res.status(500).json({ error: 'Failed to retrieve upcoming matches.' });
     }
+  });
+
+  /**
+   * GET /api/fixtures
+   * Returns real fixtures with canonical crest_url, data_source, and fetched_at from live APIs
+   * persisted to SQLite. Never returns hardcoded/demo fixtures; emits explicit NO_DATA or
+   * UNVERIFIED status when upstream APIs are empty or stale.
+   */
+  app.get('/api/fixtures', async (req: Request, res: Response) => {
+    try {
+      const date = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
+      const league = typeof req.query.league === 'string' ? req.query.league.trim() : undefined;
+      const team = typeof req.query.team === 'string' ? req.query.team.trim() : undefined;
+      const bypassCache = req.query.refresh === 'true';
+
+      const live = await getFixturesAndLiveScores({ date, league, team, bypassCache });
+      if (Array.isArray(live.fixtures) && live.fixtures.length > 0) {
+        return res.json({
+          ok: true,
+          status: 'OK',
+          data_source: live.data_source || live.source,
+          fetched_at: live.fetched_at || new Date().toISOString(),
+          stale: Boolean(live.stale),
+          cached: Boolean(live.cached),
+          date: live.date,
+          league: live.league,
+          fixtures: live.fixtures,
+        });
+      }
+
+      const cachedRows = listFixturesSnapshot({
+        limit: 40,
+        date: date && date !== 'live' ? date : '',
+        league: league || '',
+        team: team || '',
+      });
+      if (cachedRows.length > 0) {
+        return res.json({
+          ok: true,
+          status: 'UNVERIFIED',
+          data_source: 'sqlite_snapshot',
+          fetched_at: cachedRows[0]?.fetched_at || new Date().toISOString(),
+          stale: true,
+          cached: true,
+          date: live.date,
+          league: live.league,
+          limitations: [
+            ...(Array.isArray(live.limitations) ? live.limitations : []),
+            'Upstream API returned no live fixtures; showing stale SQLite snapshot marked UNVERIFIED.',
+          ],
+          fixtures: cachedRows,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        status: live.status === 'UNVERIFIED' ? 'UNVERIFIED' : 'NO_DATA',
+        data_source: live.data_source || live.source || 'none',
+        fetched_at: live.fetched_at || new Date().toISOString(),
+        stale: true,
+        cached: Boolean(live.cached),
+        date: live.date,
+        league: live.league,
+        limitations: live.limitations || ['No verified fixtures available from live API or SQLite.'],
+        fixtures: [],
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/fixtures failed', msg);
+      return res.status(502).json({
+        ok: false,
+        status: 'UNVERIFIED',
+        data_source: 'error',
+        fetched_at: new Date().toISOString(),
+        stale: true,
+        fixtures: [],
+        error: 'Failed to retrieve verified fixtures.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/match/:id
+   * Returns a single fixture from SQLite snapshot (plus saved Stage 4 verdict if available)
+   * with crest_url, data_source, and fetched_at provenance.
+   */
+  app.get('/api/match/:id', (req: Request, res: Response) => {
+    const rawId = String(req.params.id || '').trim();
+    if (!rawId || !/^[A-Za-z0-9_-]{2,80}$/.test(rawId)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'NO_DATA',
+        error: 'Invalid match id format.',
+      });
+    }
+
+    const snapshot = getFixtureSnapshotById(rawId);
+    const verdict = getStage4Verdict(rawId);
+
+    if (!snapshot && !verdict) {
+      return res.status(404).json({
+        ok: false,
+        status: 'NO_DATA',
+        fixture_id: rawId,
+        fetched_at: new Date().toISOString(),
+        data_source: 'sqlite',
+        error: 'No verified match snapshot or verdict found for this id.',
+      });
+    }
+
+    const ageMs = snapshot?.fetched_at
+      ? Date.now() - new Date(snapshot.fetched_at).getTime()
+      : Number.POSITIVE_INFINITY;
+    const isStale = !snapshot || Number.isNaN(ageMs) || ageMs > 6 * 60 * 60 * 1000;
+
+    return res.json({
+      ok: true,
+      status: snapshot && !isStale ? 'OK' : 'UNVERIFIED',
+      fixture_id: rawId,
+      data_source: snapshot?.data_source || verdict?.data_source || 'sqlite_stage4_verdicts',
+      fetched_at: snapshot?.fetched_at || verdict?.saved_at_cat || new Date().toISOString(),
+      stale: isStale,
+      crest_url: snapshot?.crest_url || {
+        home: verdict?.homeCrestUrl || null,
+        away: verdict?.awayCrestUrl || null,
+      },
+      match: snapshot || null,
+      verdict: verdict || null,
+    });
+  });
+
+  /**
+   * GET /api/fixtures/:id/markets
+   * Query params:
+   *  - group: TEAMS_PROPS (default)
+   *  - market_key: optional canonical key filter (e.g. home_shots_ou)
+   *  - homeTeam / awayTeam: optional hints when looking up baselines without a stored snapshot
+   */
+  app.get('/api/fixtures/:id/markets', (req: Request, res: Response) => {
+    const rawId = String(req.params.id || '').trim();
+    if (!rawId || !/^[A-Za-z0-9_-]{2,120}$/.test(rawId)) {
+      return res.status(400).json({
+        ok: false,
+        status: 'INVALID_ID',
+        error: 'Invalid fixture id format.',
+      });
+    }
+
+    const group = String(req.query.group || TEAMS_PROPS_GROUP).trim().toUpperCase();
+    const marketKey = String(req.query.market_key || '').trim().toLowerCase();
+
+    if (group !== TEAMS_PROPS_GROUP) {
+      return res.status(400).json({
+        ok: false,
+        status: 'UNSUPPORTED_GROUP',
+        error: `Unsupported market group "${group}". Supported: ${TEAMS_PROPS_GROUP}.`,
+      });
+    }
+
+    if (marketKey && !TEAMS_PROPS_MARKETS.some((m) => m.market_key === marketKey)) {
+      return res.status(404).json({
+        ok: false,
+        status: 'UNKNOWN_MARKET_KEY',
+        market_key: marketKey,
+        error: `Unknown TEAMS_PROPS market_key "${marketKey}".`,
+      });
+    }
+
+    const snapshot = getFixtureSnapshotById(rawId);
+    const homeTeam = snapshot?.homeTeam || String(req.query.homeTeam || '').trim() || null;
+    const awayTeam = snapshot?.awayTeam || String(req.query.awayTeam || '').trim() || null;
+    const resolvedFixtureId = snapshot?.fixture_id || rawId;
+
+    // Load stored market_odds_snapshots; if none stored yet, normalize honest locked catalog entries
+    let storedRows = getMarketOddsSnapshots({ fixtureId: resolvedFixtureId, marketKey: '' });
+    if (storedRows.length === 0) {
+      const normalized = normalizeTeamPropOddsSnapshots({
+        fixtureId: resolvedFixtureId,
+        providerPayload: null,
+        providerSource: snapshot?.data_source || 'unavailable',
+        provenance: snapshot
+          ? `No bookmaker odds feed available yet for ${resolvedFixtureId}; all lines marked LOCKED per Zero Guesses Gate.`
+          : `Fixture snapshot unavailable for ${rawId}; returning canonical 27-market catalog marked LOCKED.`,
+      });
+      if (snapshot) {
+        upsertMarketOddsSnapshots(normalized);
+      }
+      storedRows = normalized;
+    }
+
+    const homeStats = homeTeam ? getTeamHistoricalPropStats(homeTeam, 25) : [];
+    const awayStats = awayTeam ? getTeamHistoricalPropStats(awayTeam, 25) : [];
+    const baselines = buildHistoricalTeamPropBaselines(homeStats, awayStats);
+
+    const markets = groupTeamPropSnapshotsByMarket({
+      snapshots: storedRows,
+      marketKey,
+      baselines,
+    });
+
+    const lockedCount = markets.filter((m) => m.is_locked).length;
+    const eligibleCount = markets.filter((m) => m.slip_eligibility === 'ELIGIBLE').length;
+
+    return res.json({
+      ok: true,
+      fixture_id: resolvedFixtureId,
+      market_group: TEAMS_PROPS_GROUP,
+      market_key_filter: marketKey || null,
+      total_catalog_markets: TEAMS_PROPS_MARKETS.length,
+      returned_markets: markets.length,
+      eligible_count: eligibleCount,
+      locked_count: lockedCount,
+      fixture: snapshot
+        ? {
+            homeTeam: snapshot.homeTeam,
+            awayTeam: snapshot.awayTeam,
+            homeCrestUrl: snapshot.crest_url?.home || null,
+            awayCrestUrl: snapshot.crest_url?.away || null,
+            competition: snapshot.competition || null,
+            kickoffCat: snapshot.kickoffCat || null,
+            status: snapshot.status || null,
+          }
+        : homeTeam || awayTeam
+          ? {
+              homeTeam,
+              awayTeam,
+              homeCrestUrl: null,
+              awayCrestUrl: null,
+              competition: null,
+              kickoffCat: null,
+              status: 'NO_SNAPSHOT',
+            }
+          : null,
+      data_source: storedRows[0]?.provider_source || snapshot?.data_source || 'unavailable',
+      fetched_at_cat: storedRows[0]?.fetched_at_cat || new Date().toISOString(),
+      team_prop_baselines: baselines,
+      markets,
+    });
   });
 
   /**
@@ -2189,7 +2441,7 @@ async function startServer() {
    * POST /api/memory/backfill
    * Triggers or awaits the worldwide historical football archive ingestion job.
    */
-  app.post('/api/memory/backfill', async (req: Request, res: Response) => {
+  app.post('/api/memory/backfill', requireAdmin, async (req: Request, res: Response) => {
     try {
       const scope =
         req.body?.scope === 'all' || req.query?.scope === 'all' ? 'all' : 'global_core';
@@ -2250,7 +2502,7 @@ async function startServer() {
    * POST /api/research/outcome
    * Post-outcome grading loop: records actual verification outcome for a cached query/claim.
    */
-  app.post('/api/research/outcome', async (req: Request, res: Response) => {
+  app.post('/api/research/outcome', requireAdmin, async (req: Request, res: Response) => {
     try {
       const { cacheKey, actualOutcome, wasAccurate } = req.body ?? {};
       if (typeof cacheKey !== 'string' || !cacheKey.trim() || typeof wasAccurate !== 'boolean') {
@@ -2363,7 +2615,7 @@ async function startServer() {
    * POST /api/search/cache/clear
    * Clears all tiered in-memory caches (2m live, 30m news, 6h standings/H2H).
    */
-  app.post('/api/search/cache/clear', (_req: Request, res: Response) => {
+  app.post('/api/search/cache/clear', requireAdmin, (_req: Request, res: Response) => {
     clearSearchCache();
     clearFootballCaches();
     res.json({
@@ -2539,9 +2791,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/brain/memory', async (req: Request, res: Response) => {
+  app.get('/api/brain/memory', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const userId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+      const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+      const userId = isAdminUser(req.user) ? requestedUserId : req.user?.uid;
       const memories = await listCortexisMemories(userId);
       return res.json({ memories });
     } catch (err: unknown) {
@@ -2551,7 +2804,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/brain/memory', async (req: Request, res: Response) => {
+  app.post('/api/brain/memory', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { category, content, importance, tags, userId } = req.body ?? {};
       if (typeof content !== 'string' || !content.trim()) {
@@ -2572,6 +2825,7 @@ async function startServer() {
       const safeCategory =
         typeof category === 'string' && validCategories.has(category) ? category : 'knowledge';
 
+      const ownerId = isAdminUser(req.user) && typeof userId === 'string' ? userId : req.user?.uid;
       const record = await storeCortexisMemory({
         category: safeCategory as
           | 'working'
@@ -2587,7 +2841,7 @@ async function startServer() {
         content: content.trim(),
         importance: Number.isFinite(Number(importance)) ? Number(importance) : 0.75,
         tags: Array.isArray(tags) ? tags.map(String) : [],
-        userId: typeof userId === 'string' ? userId : undefined,
+        userId: ownerId,
       });
       return res.json({ record });
     } catch (err: unknown) {
@@ -2597,9 +2851,16 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/brain/memory/:id', async (req: Request, res: Response) => {
+  app.delete('/api/brain/memory/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
-      const deleted = await deleteCortexisMemory(req.params.id);
+      const deleted = await deleteCortexisMemory(
+        req.params.id,
+        req.user?.uid,
+        isAdminUser(req.user),
+      );
+      if (!deleted) {
+        return res.status(404).json({ error: 'Memory not found or not owned by this user.' });
+      }
       return res.json({ deleted });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
@@ -2608,7 +2869,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/brain/forecasts', (_req: Request, res: Response) => {
+  app.get('/api/brain/forecasts', requireAuth, (_req: Request, res: Response) => {
     try {
       return res.json(listCortexisForecasts());
     } catch (err: unknown) {
@@ -2618,7 +2879,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/brain/forecasts', (req: Request, res: Response) => {
+  app.post('/api/brain/forecasts', requireAuth, (req: Request, res: Response) => {
     try {
       const { statement, numericSeries, baselineProbability } = req.body ?? {};
       if (typeof statement !== 'string' || !statement.trim()) {
@@ -2642,7 +2903,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/brain/forecasts/resolve', (req: Request, res: Response) => {
+  app.post('/api/brain/forecasts/resolve', requireAdmin, (req: Request, res: Response) => {
     try {
       const { forecastId, actualOccurred } = req.body ?? {};
       if (typeof forecastId !== 'string' || typeof actualOccurred !== 'boolean') {
@@ -2662,11 +2923,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/brain/approvals', (_req: Request, res: Response) => {
+  app.get('/api/brain/approvals', requireAdmin, (_req: Request, res: Response) => {
     return res.json({ approvals: listCortexisApprovals() });
   });
 
-  app.post('/api/brain/approvals/:id/resolve', async (req: Request, res: Response) => {
+  app.post('/api/brain/approvals/:id/resolve', requireAdmin, async (req: Request, res: Response) => {
     try {
       const { decision } = req.body ?? {};
       if (decision !== 'approve' && decision !== 'reject') {

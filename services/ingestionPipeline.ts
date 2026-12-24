@@ -643,6 +643,8 @@ export async function runIncrementalIngestionSync(options?: {
         continue;
       }
 
+      const { paceProviderCall } = await import('./providerPacer.js');
+      await paceProviderCall('fapi:api.football-data.org', 6200);
       const url = `https://api.football-data.org/v4/competitions/${encodeURIComponent(code)}/matches`;
       const res = await fetchWithRateLimitBackoff(url, { 'X-Auth-Token': fdKey }, syncKey);
       if (!res.ok || !res.data) {

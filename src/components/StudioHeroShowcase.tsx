@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, Radio } from 'lucide-react';
 import type { FixtureItem } from '../types/chat';
+import { TeamCrest } from './TeamCrest';
 
 interface StudioHeroShowcaseProps {
   upcomingFixtures: FixtureItem[];
@@ -106,8 +107,24 @@ export function StudioHeroShowcase({
                   className="group flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:opacity-50"
                 >
                   <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold text-white group-hover:text-emerald-300 transition-colors">
-                      {fix.homeTeam} vs {fix.awayTeam}
+                    <div className="flex items-center gap-2 truncate text-sm font-semibold text-white group-hover:text-emerald-300 transition-colors">
+                      <TeamCrest
+                        teamName={fix.homeTeam}
+                        crestUrl={fix.homeCrestUrl ?? fix.crest_url?.home}
+                        size="xs"
+                        surface="dark"
+                        showPendingLabel={false}
+                      />
+                      <span className="truncate">{fix.homeTeam}</span>
+                      <span className="text-slate-400 font-normal text-xs">vs</span>
+                      <TeamCrest
+                        teamName={fix.awayTeam}
+                        crestUrl={fix.awayCrestUrl ?? fix.crest_url?.away}
+                        size="xs"
+                        surface="dark"
+                        showPendingLabel={false}
+                      />
+                      <span className="truncate">{fix.awayTeam}</span>
                     </div>
                     <div className="truncate text-[11px] text-slate-300 tabular-nums">
                       {fix.competition}

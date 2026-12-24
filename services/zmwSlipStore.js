@@ -239,17 +239,34 @@ export function syncZmwSlipsFromArchive() {
   };
 }
 
+let zmwOwnerColEnsured = false;
+
+function ensureZmwOwnerColumn(db) {
+  if (!db || zmwOwnerColEnsured) return;
+  try {
+    const cols = db.prepare(`PRAGMA table_info(zmw_slips)`).all();
+    if (!cols.some((c) => c.name === 'owner_uid')) {
+      db.exec(`ALTER TABLE zmw_slips ADD COLUMN owner_uid TEXT DEFAULT ''`);
+    }
+    zmwOwnerColEnsured = true;
+  } catch {
+    // non-fatal
+  }
+}
+
 export function createZmwSlip({
   title = '',
   slipType = 'multi',
   stakeZmw = 50,
   legs = [],
   sourceType = 'screenshot_queue',
+  ownerUid = '',
 } = {}) {
   const db = getDb();
   if (!db) {
     return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
   }
+  ensureZmwOwnerColumn(db);
 
   const cleanLegs = (Array.isArray(legs) ? legs : []).filter(
     (l) => l && String(l.homeTeam || '').trim() && String(l.awayTeam || '').trim() && String(l.selection || '').trim(),
@@ -303,8 +320,8 @@ export function createZmwSlip({
   const insertSlip = db.prepare(
     `INSERT INTO zmw_slips (
       slip_uuid, title, slip_type, stake_zmw, combined_odds, potential_return_zmw,
-      payout_zmw, net_profit_zmw, status, source_type, created_at_cat
-    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'PENDING', ?, ?)`,
+      payout_zmw, net_profit_zmw, status, source_type, owner_uid, created_at_cat
+    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'PENDING', ?, ?, ?)`,
   );
 
   const insertLeg = db.prepare(
@@ -325,6 +342,7 @@ export function createZmwSlip({
       combinedOdds,
       potentialReturnZmw,
       String(sourceType || 'screenshot_queue'),
+      String(ownerUid || '').trim(),
       createdAtCat,
     );
     slipId = Number(info.lastInsertRowid);
@@ -361,7 +379,7 @@ export function createZmwSlip({
   };
 }
 
-export function listZmwSlipsAndSummary({ status = '', limit = 40 } = {}) {
+export function listZmwSlipsAndSummary({ status = '', limit = 40, ownerUid = '' } = {}) {
   const db = getDb();
   if (!db) {
     return {
@@ -382,10 +400,14 @@ export function listZmwSlipsAndSummary({ status = '', limit = 40 } = {}) {
       },
     };
   }
+  ensureZmwOwnerColumn(db);
 
   syncZmwSlipsFromArchive();
 
-  const allSlips = db.prepare(`SELECT * FROM zmw_slips ORDER BY id DESC`).all();
+  const cleanOwner = String(ownerUid || '').trim();
+  const allSlips = cleanOwner
+    ? db.prepare(`SELECT * FROM zmw_slips WHERE COALESCE(owner_uid, '') = ? ORDER BY id DESC`).all(cleanOwner)
+    : db.prepare(`SELECT * FROM zmw_slips ORDER BY id DESC`).all();
   let pendingSlips = 0;
   let wonSlips = 0;
   let lostSlips = 0;
@@ -446,9 +468,10 @@ export function listZmwSlipsAndSummary({ status = '', limit = 40 } = {}) {
   };
 }
 
-export function manualSettleZmwSlip(slipId, { status } = {}) {
+export function manualSettleZmwSlip(slipId, { status, ownerUid = '', isAdmin = false } = {}) {
   const db = getDb();
   if (!db) return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
+  ensureZmwOwnerColumn(db);
 
   const idNum = Number.parseInt(String(slipId), 10);
   if (!Number.isInteger(idNum) || idNum <= 0) {
@@ -463,6 +486,9 @@ export function manualSettleZmwSlip(slipId, { status } = {}) {
   const slip = db.prepare(`SELECT * FROM zmw_slips WHERE id = ?`).get(idNum);
   if (!slip) {
     return { ok: false, statusCode: 404, error: `Slip #${idNum} not found.` };
+  }
+  if (!isAdmin && String(slip.owner_uid || '') !== String(ownerUid || '').trim()) {
+    return { ok: false, statusCode: 403, error: 'Forbidden: You do not own this ZMW slip.' };
   }
 
   const stake = Number(slip.stake_zmw) || 0;
@@ -498,13 +524,22 @@ export function manualSettleZmwSlip(slipId, { status } = {}) {
   };
 }
 
-export function deleteZmwSlip(slipId) {
+export function deleteZmwSlip(slipId, { ownerUid = '', isAdmin = false } = {}) {
   const db = getDb();
   if (!db) return { ok: false, statusCode: 503, error: 'SQLite database unavailable.' };
+  ensureZmwOwnerColumn(db);
 
   const idNum = Number.parseInt(String(slipId), 10);
   if (!Number.isInteger(idNum) || idNum <= 0) {
     return { ok: false, statusCode: 400, error: 'Valid numeric slip id is required.' };
+  }
+
+  const existing = db.prepare(`SELECT id, COALESCE(owner_uid, '') AS owner_uid FROM zmw_slips WHERE id = ?`).get(idNum);
+  if (!existing) {
+    return { ok: false, statusCode: 404, error: `Slip #${idNum} not found.` };
+  }
+  if (!isAdmin && existing.owner_uid !== String(ownerUid || '').trim()) {
+    return { ok: false, statusCode: 403, error: 'Forbidden: You do not own this ZMW slip.' };
   }
 
   const info = db.prepare(`DELETE FROM zmw_slips WHERE id = ?`).run(idNum);

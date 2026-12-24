@@ -39,11 +39,14 @@ export const ALLOWED_SCREENSHOT_MIME_TYPES = Object.freeze([
   'image/heic',
 ]);
 
+const DEPRECATED_GEMINI_MODEL_RE = /^(models\/)?(gemini-(1\.5|2\.0|2\.5)-|gemini-pro$)/i;
+const rawVisionModelEnv =
+  typeof process !== 'undefined' ? process.env?.SCREENSHOT_VISION_MODEL?.trim() || '' : '';
 const PRIMARY_VISION_MODEL =
-  (typeof process !== 'undefined' && process.env?.SCREENSHOT_VISION_MODEL?.trim()) ||
-  'gemini-3.5-flash-lite';
-const FALLBACK_VISION_MODEL = 'gemini-helium';
-const DEFAULT_VISION_TIMEOUT_MS = 28000;
+  rawVisionModelEnv && !DEPRECATED_GEMINI_MODEL_RE.test(rawVisionModelEnv)
+    ? rawVisionModelEnv.replace(/^models\//i, '')
+    : 'gemini-3.5-flash-lite';
+const DEFAULT_VISION_TIMEOUT_MS = 38000;
 
 let cachedVisionAiClient = null;
 
@@ -671,7 +674,11 @@ export async function extractFixturesFromScreenshot({
   const invokeVisionInteraction = async (modelName, perCallTimeoutMs) => {
     const timeoutToken = Symbol('vision_timeout');
     const generationConfig =
-      modelName === PRIMARY_VISION_MODEL ? { thinking_level: 'low' } : undefined;
+      modelName === 'gemini-helium'
+        ? { thinking_level: 'low' }
+        : modelName === 'gemini-4-neon'
+          ? { thinking_level: 'low' }
+          : undefined;
 
     const callPromise = client.interactions.create({
       model: modelName,
@@ -691,11 +698,20 @@ export async function extractFixturesFromScreenshot({
       },
       store: false,
     });
+    // Prevent unhandledRejection if the timeout wins the race and the SDK call rejects later.
+    callPromise.catch(() => {});
 
-    const interaction = await Promise.race([
-      callPromise,
-      new Promise((resolve) => setTimeout(() => resolve(timeoutToken), perCallTimeoutMs)),
-    ]);
+    let timeoutHandle;
+    const timeoutPromise = new Promise((resolve) => {
+      timeoutHandle = setTimeout(() => resolve(timeoutToken), perCallTimeoutMs);
+    });
+
+    let interaction;
+    try {
+      interaction = await Promise.race([callPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
 
     if (interaction === timeoutToken) {
       const timeoutErr = new Error(`${modelName} vision extraction timed out after ${perCallTimeoutMs}ms`);
@@ -708,51 +724,80 @@ export async function extractFixturesFromScreenshot({
 
   let activeModel = PRIMARY_VISION_MODEL;
   try {
-    let interaction;
-    const primaryCoolingDown = isProviderCoolingDown(PRIMARY_VISION_MODEL);
-    const fallbackCoolingDown = isProviderCoolingDown(FALLBACK_VISION_MODEL);
+    const baseChain = Array.from(
+      new Set([
+        PRIMARY_VISION_MODEL,
+        'gemini-3.5-flash-lite',
+        'gemini-helium',
+        'gemini-4-neon',
+      ]),
+    );
+    const healthyModels = baseChain.filter((m) => !isProviderCoolingDown(m));
+    const coolingModels = baseChain.filter((m) => isProviderCoolingDown(m));
+    const orderedModels = [...healthyModels, ...coolingModels];
+    const totalBudgetMs = Math.max(timeoutMs, 42000);
 
-    if (primaryCoolingDown && !fallbackCoolingDown && PRIMARY_VISION_MODEL !== FALLBACK_VISION_MODEL) {
-      activeModel = FALLBACK_VISION_MODEL;
-      await paceProviderCall(`ai:${activeModel}`, 200);
-      interaction = await invokeVisionInteraction(activeModel, Math.max(10000, timeoutMs));
-    } else {
+    let interaction = null;
+    let lastErr = null;
+    for (let i = 0; i < orderedModels.length; i += 1) {
+      const candidateModel = orderedModels[i];
+      activeModel = candidateModel;
+      const elapsed = Date.now() - startedAt;
+      const remaining = totalBudgetMs - elapsed;
+      if (i > 0 && remaining < 6000) break;
+
+      const perModelCap =
+        candidateModel === 'gemini-3.5-flash-lite'
+          ? 14000
+          : candidateModel === 'gemini-helium'
+            ? 18000
+            : 20000;
+      const attemptBudget = Math.max(8000, Math.min(perModelCap, remaining));
+
       try {
-        const primaryBudget = Math.min(timeoutMs, Math.max(12000, Math.round(timeoutMs * 0.65)));
-        await paceProviderCall(`ai:${PRIMARY_VISION_MODEL}`, 200);
-        interaction = await invokeVisionInteraction(PRIMARY_VISION_MODEL, primaryBudget);
-      } catch (primaryErr) {
+        await paceProviderCall(`ai:${candidateModel}`, 150);
+        interaction = await invokeVisionInteraction(candidateModel, attemptBudget);
+        lastErr = null;
+        break;
+      } catch (attemptErr) {
+        lastErr = attemptErr;
         const status =
-          primaryErr && typeof primaryErr === 'object'
-            ? primaryErr.status ?? primaryErr.httpStatus ?? null
+          attemptErr && typeof attemptErr === 'object'
+            ? attemptErr.status ?? attemptErr.httpStatus ?? null
             : null;
-        const msg = String(primaryErr?.message || '');
-        const isQuotaOrBlock =
+        const msg = String(attemptErr?.message || '');
+        const isHardKeyError = status === 401 || /api_key_invalid|invalid api key/i.test(msg);
+        if (isHardKeyError) {
+          throw attemptErr;
+        }
+        const isTransientOverload =
+          Boolean(attemptErr?.isTimeout) ||
           status === 429 ||
           status === 403 ||
           status === 432 ||
-          /resource_exhausted|quota|rate limit/i.test(msg);
-        if (isQuotaOrBlock) {
-          recordProviderCooldown(PRIMARY_VISION_MODEL, { httpStatus: status, reason: msg });
+          status === 503 ||
+          status === 504 ||
+          /resource_exhausted|quota|rate limit|high demand|overloaded|unavailable|timeout/i.test(msg);
+        if (status === 404 || /no longer available|not found/i.test(msg)) {
+          recordProviderCooldown(candidateModel, {
+            httpStatus: 404,
+            reason: msg,
+            cooldownMs: 6 * 60 * 60 * 1000,
+          });
+        } else if (isTransientOverload) {
+          recordProviderCooldown(candidateModel, {
+            httpStatus: status ?? (attemptErr?.isTimeout ? 504 : 503),
+            reason: msg,
+          });
         }
-
-        const shouldFallback =
-          PRIMARY_VISION_MODEL !== FALLBACK_VISION_MODEL &&
-          (Boolean(primaryErr?.isTimeout) ||
-            status === 429 ||
-            status === 404 ||
-            status === 503 ||
-            status === 504 ||
-            /resource_exhausted|timeout|unavailable|high demand|overloaded|rate limit|not found/i.test(msg));
-        if (!shouldFallback) {
-          throw primaryErr;
-        }
-
-        activeModel = FALLBACK_VISION_MODEL;
-        const remainingBudget = Math.max(9000, timeoutMs - (Date.now() - startedAt));
-        await paceProviderCall(`ai:${activeModel}`, 200);
-        interaction = await invokeVisionInteraction(activeModel, remainingBudget);
+        logger.info(
+          `Vision OCR attempt ${i + 1}/${orderedModels.length} (${candidateModel}) failed: ${msg.slice(0, 120)}`,
+        );
       }
+    }
+
+    if (!interaction) {
+      throw lastErr || new Error('All configured vision extraction models timed out or failed.');
     }
 
     clearProviderCooldown(activeModel);

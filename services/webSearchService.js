@@ -786,26 +786,41 @@ const searchProviders = {
         throw makeProviderError('SERPER_API_KEY is not configured');
       }
 
-      const effectiveQuery = applyDomainOperatorsToQuery(query, includeDomains, excludeDomains);
+      const cleanBaseQuery = compactText(String(query || '').trim(), 480);
+      const effectiveQuery = compactText(
+        applyDomainOperatorsToQuery(cleanBaseQuery, includeDomains, excludeDomains),
+        500,
+      );
+      if (!effectiveQuery) {
+        throw makeProviderError('Serper query is empty');
+      }
+      const safeNum = Math.max(1, Math.min(10, Number(maxResults) || 10));
       const endpoint = topic === 'news' ? 'https://google.serper.dev/news' : 'https://google.serper.dev/search';
-      const bodyPayload = { q: effectiveQuery, num: maxResults };
+      const bodyPayload = { q: effectiveQuery, num: safeNum };
       const tbsMap = { day: 'qdr:d', week: 'qdr:w', month: 'qdr:m', year: 'qdr:y' };
-      if (timeRange && tbsMap[timeRange]) {
+      if (timeRange && tbsMap[timeRange] && topic !== 'news') {
         bodyPayload.tbs = tbsMap[timeRange];
       }
 
-      const response = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-API-KEY': apiKey,
+      const sendSerper = (payload) =>
+        fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-API-KEY': apiKey,
+            },
+            body: JSON.stringify(payload),
           },
-          body: JSON.stringify(bodyPayload),
-        },
-        timeoutMs,
-      );
+          timeoutMs,
+        );
+
+      let response = await sendSerper(bodyPayload);
+      // Retry once with simplified payload if Serper returns HTTP 400 (e.g. rejected tbs or domain operators)
+      if (response.status === 400 && (bodyPayload.tbs || effectiveQuery !== cleanBaseQuery)) {
+        response = await sendSerper({ q: cleanBaseQuery, num: safeNum });
+      }
 
       if (!response.ok) {
         const errorBody = await response.text().catch(() => '');
@@ -937,16 +952,22 @@ const searchProviders = {
       }
       const timeoutToken = Symbol('gemini_grounding_timeout');
       const perCallTimeout = Math.max(3000, Math.min(timeoutMs || 7000, 9000));
+      let timerId;
+      const groundingPromise = client.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: `Search live web news and team updates for: ${query}. Summarize confirmed injuries, suspensions, probable lineups, and recent form concisely.`,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      groundingPromise.catch(() => {});
       const response = await Promise.race([
-        client.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents: `Search live web news and team updates for: ${query}. Summarize confirmed injuries, suspensions, probable lineups, and recent form concisely.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
+        groundingPromise,
+        new Promise((resolve) => {
+          timerId = setTimeout(() => resolve(timeoutToken), perCallTimeout);
         }),
-        new Promise((resolve) => setTimeout(() => resolve(timeoutToken), perCallTimeout)),
       ]);
+      if (timerId) clearTimeout(timerId);
 
       if (response === timeoutToken) {
         const err = new Error(`Gemini Search Grounding timed out after ${perCallTimeout}ms`);
@@ -1062,25 +1083,31 @@ function buildEngineRotation({ provider, deepAnalysis, topic }) {
   const zeroKeyOrder = [
     ...(topic === 'news' ? ['google_news_rss'] : []),
     'duckduckgo',
+    ...(topic !== 'news' ? ['google_news_rss'] : []),
     ...(searchProviders.searxng.isConfigured() ? ['searxng'] : []),
   ];
   const apiOrder = ['tavily', 'serper'].filter((p) => searchProviders[p].isConfigured());
+  const groundingTail = searchProviders.gemini_grounding?.isConfigured?.() ? ['gemini_grounding'] : [];
   const requested = provider && searchProviders[provider] ? provider : null;
 
   let baseOrder;
   if (requested) {
-    const rest = [...zeroKeyOrder, ...apiOrder, ...(topic !== 'news' ? ['google_news_rss'] : [])].filter(
+    const rest = [...zeroKeyOrder, ...apiOrder, ...groundingTail].filter(
       (p) => p !== requested,
     );
     baseOrder = [requested, ...new Set(rest)];
   } else if ((deepAnalysis || topic === 'news') && apiOrder.length > 0) {
-    baseOrder = [...apiOrder, ...zeroKeyOrder];
+    baseOrder = [...apiOrder, ...zeroKeyOrder, ...groundingTail];
   } else {
-    baseOrder = [...zeroKeyOrder, ...apiOrder];
+    baseOrder = [...zeroKeyOrder, ...apiOrder, ...groundingTail];
   }
 
   const healthy = baseOrder.filter((eng) => !isProviderInCooldown(eng));
-  return healthy.length > 0 ? healthy : baseOrder.filter((eng) => eng === 'duckduckgo' || eng === 'google_news_rss');
+  return healthy.length > 0
+    ? healthy
+    : [...new Set(['google_news_rss', ...groundingTail, 'duckduckgo'])].filter((eng) =>
+        Boolean(searchProviders[eng]?.isConfigured?.()),
+      );
 }
 
 async function runSingleEngine(providerName, query, options) {
@@ -1902,6 +1929,12 @@ export async function searchStrictWebNews(
     }
     configured.push(p);
   }
+  if (configured.length === 0 && !_providersMap && providerRegistry.google_news_rss?.isConfigured?.()) {
+    configured.push('google_news_rss');
+    if (providerRegistry.gemini_grounding?.isConfigured?.()) {
+      configured.push('gemini_grounding');
+    }
+  }
 
   for (const providerName of configured) {
     const providerImpl = providerRegistry[providerName];
@@ -2188,21 +2221,32 @@ export function getSearchServiceStatus() {
     };
   };
 
+  const ddgStatus = buildProviderStatus('duckduckgo', true, 'Free / Unlimited');
+  const rssStatus = buildProviderStatus('google_news_rss', true, 'Free Live News RSS');
+  const tavilyStatus = buildProviderStatus('tavily', searchProviders.tavily.isConfigured(), 'Free Tier API');
+  const serperStatus = buildProviderStatus('serper', searchProviders.serper.isConfigured(), '2,500 free queries');
+  const activeNames = [
+    tavilyStatus.healthy ? 'tavily' : null,
+    serperStatus.healthy ? 'serper' : null,
+    rssStatus.healthy ? 'google_news_rss' : null,
+    ddgStatus.healthy ? 'duckduckgo' : null,
+  ].filter(Boolean);
+
   return {
-    activeProvider: 'duckduckgo + google_news_rss (free primary)',
+    activeProvider: activeNames.length > 0 ? activeNames.join(' + ') : 'google_news_rss',
     fallbackChain: [
-      'duckduckgo',
       'google_news_rss',
+      'duckduckgo',
       ...(searxConfigured ? ['searxng'] : []),
       'tavily',
       'serper',
     ],
     providers: [
-      buildProviderStatus('duckduckgo', true, 'Free / Unlimited'),
-      buildProviderStatus('google_news_rss', true, 'Free Live News RSS'),
+      rssStatus,
+      ddgStatus,
       buildProviderStatus('searxng', searxConfigured, 'Self-Hosted (SEARXNG_URL)'),
-      buildProviderStatus('tavily', searchProviders.tavily.isConfigured(), 'Free Tier API'),
-      buildProviderStatus('serper', searchProviders.serper.isConfigured(), '2,500 free queries'),
+      tavilyStatus,
+      serperStatus,
     ],
     footballDomains: FOOTBALL_HIGH_SIGNAL_DOMAINS,
     cache: searchCache.getStats(),

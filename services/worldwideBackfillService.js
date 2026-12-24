@@ -14,9 +14,12 @@ import {
   getBackfillCheckpoint,
   getMemoryStats,
   importMatchRecords,
+  isProviderCoolingDown,
   listBackfillProgress,
+  recordProviderCooldown,
   upsertBackfillCheckpoint,
 } from './memoryService.js';
+import { paceProviderCall } from './providerPacer.js';
 
 const DEFAULT_FETCH_TIMEOUT_MS = 25000;
 
@@ -1071,21 +1074,43 @@ async function runApiFootballGlobalBackfill({ scope, forceRefresh }) {
 
 async function runFootballDataOrgBackfill({ scope, forceRefresh }) {
   const apiKey = String(process.env.FOOTBALL_DATA_API_KEY || '').trim();
-  if (!apiKey) return { enabled: false, imported: 0, sources: 0 };
+  if (!apiKey || isProviderCoolingDown('football-data.org')) {
+    return { enabled: Boolean(apiKey), imported: 0, sources: 0 };
+  }
 
   let totalImported = 0;
   let sourcesDone = 0;
 
   try {
+    await paceProviderCall('fapi:api.football-data.org', 6200);
     const compRes = await fetchWithTimeout('https://api.football-data.org/v4/competitions', {
       headers: { 'X-Auth-Token': apiKey },
     });
-    if (!compRes.ok) return { enabled: true, imported: 0, sources: 0 };
+    if (!compRes.ok) {
+      if (compRes.status === 429) {
+        const bodyText = await compRes.text().catch(() => '');
+        const retryHeader = Number(compRes.headers.get('retry-after'));
+        const bodyWaitMatch = bodyText.match(/wait\s+(\d+)\s*seconds?/i);
+        const waitSec =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : bodyWaitMatch
+              ? Number(bodyWaitMatch[1])
+              : null;
+        recordProviderCooldown('football-data.org', {
+          httpStatus: 429,
+          reason: `HTTP 429: ${bodyText.slice(0, 140)}`,
+          cooldownMs: waitSec ? Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000)) : null,
+        });
+      }
+      return { enabled: true, imported: 0, sources: 0 };
+    }
 
     const compJson = await compRes.json();
     const competitions = Array.isArray(compJson?.competitions) ? compJson.competitions : [];
 
     for (const c of competitions) {
+      if (isProviderCoolingDown('football-data.org')) break;
       const code = c?.code || c?.id;
       const name = c?.name || String(code);
       if (!code) continue;
@@ -1093,12 +1118,27 @@ async function runFootballDataOrgBackfill({ scope, forceRefresh }) {
       const sourceKey = `fdorg:${code}`;
       if (shouldSkipCheckpoint(sourceKey, forceRefresh, 24)) continue;
 
+      await paceProviderCall('fapi:api.football-data.org', 6200);
       const matchRes = await fetchWithTimeout(
         `https://api.football-data.org/v4/competitions/${code}/matches`,
         { headers: { 'X-Auth-Token': apiKey } },
       );
       if (!matchRes.ok) {
         if (matchRes.status === 429) {
+          const bodyText = await matchRes.text().catch(() => '');
+          const retryHeader = Number(matchRes.headers.get('retry-after'));
+          const bodyWaitMatch = bodyText.match(/wait\s+(\d+)\s*seconds?/i);
+          const waitSec =
+            Number.isFinite(retryHeader) && retryHeader > 0
+              ? retryHeader
+              : bodyWaitMatch
+                ? Number(bodyWaitMatch[1])
+                : null;
+          recordProviderCooldown('football-data.org', {
+            httpStatus: 429,
+            reason: `HTTP 429: ${bodyText.slice(0, 140)}`,
+            cooldownMs: waitSec ? Math.min(180000, Math.max(5000, Math.ceil(waitSec + 2) * 1000)) : null,
+          });
           logger.warn('Football-Data.org rate limit hit, saving progress');
           break;
         }

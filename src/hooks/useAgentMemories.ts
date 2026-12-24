@@ -5,6 +5,8 @@ import type {
   AgentMemoryRecord,
   AgentMemoryType,
 } from '../types/chat';
+import { auth } from '../lib/firebase';
+import { authFetch } from '../utils/authFetch';
 import { loadAgentMemoriesCache, saveAgentMemoriesCache } from '../utils/offlineStorage';
 import { ZAMBIA_LOCALE, ZAMBIA_TIMEZONE } from '../utils/zambiaTime';
 
@@ -165,11 +167,23 @@ export function useAgentMemories({
       return;
     }
 
+    if (!auth?.currentUser) {
+      const cached = sortAgentMemories(loadAgentMemoriesCache());
+      setMemories(cached);
+      setError(null);
+      return;
+    }
+
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/memory?limit=200');
+      const res = await authFetch('/api/memory?limit=200');
       const data = (await res.json()) as Partial<AgentMemoryListResponse> & { error?: string };
+      if (res.status === 401) {
+        setMemories(sortAgentMemories(loadAgentMemoriesCache()));
+        setError(null);
+        return;
+      }
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to load long-term memories.');
       }
@@ -201,7 +215,7 @@ export function useAgentMemories({
   const sendDeleteRequest = useCallback(
     async (memory: AgentMemoryRecord, keepalive = false) => {
       try {
-        const res = await fetch(`/api/memory/${memory.id}`, {
+        const res = await authFetch(`/api/memory/${memory.id}`, {
           method: 'DELETE',
           keepalive,
         });
@@ -303,7 +317,8 @@ export function useAgentMemories({
         undoTimerRef.current = null;
       }
       pendingUndoRef.current = null;
-      void fetch(`/api/memory/${active.memory.id}`, {
+      if (!auth?.currentUser) return;
+      void authFetch(`/api/memory/${active.memory.id}`, {
         method: 'DELETE',
         keepalive: true,
       }).catch(() => {});
@@ -375,7 +390,7 @@ export function useAgentMemories({
       setSavingNote(true);
       setError(null);
       try {
-        const res = await fetch('/api/memory', {
+        const res = await authFetch('/api/memory', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -417,7 +432,7 @@ export function useAgentMemories({
       setError(null);
 
       try {
-        const res = await fetch(`/api/memory/${memory.id}`, {
+        const res = await authFetch(`/api/memory/${memory.id}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ is_pinned: nextPinned }),
@@ -447,7 +462,7 @@ export function useAgentMemories({
     setError(null);
     if (isOnlineRef.current) {
       try {
-        const res = await fetch('/api/memory/export');
+        const res = await authFetch('/api/memory/export');
         if (res.ok) {
           const text = await res.text();
           const parsed = JSON.parse(text) as unknown;
@@ -494,7 +509,7 @@ export function useAgentMemories({
           throw new Error('JSON file must contain a non-empty "memories" array.');
         }
 
-        const res = await fetch('/api/memory/import', {
+        const res = await authFetch('/api/memory/import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ memories: candidateArray }),
@@ -530,7 +545,7 @@ export function useAgentMemories({
     setError(null);
 
     try {
-      const res = await fetch('/api/memory/unpinned', { method: 'DELETE' });
+      const res = await authFetch('/api/memory/unpinned', { method: 'DELETE' });
       const data = (await res.json()) as {
         ok?: boolean;
         deleted?: number;

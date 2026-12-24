@@ -7,6 +7,7 @@ import type {
   ResearchSearchPreset,
   SearchServiceStatusResponse,
 } from '../types/chat';
+import { authFetch } from '../utils/authFetch';
 import { EvidenceInspectorPanel } from './EvidenceInspectorPanel';
 import { SourceCards } from './SourceCards';
 
@@ -156,7 +157,7 @@ export function SearchTesterView({
   async function handleClearCache() {
     setClearing(true);
     try {
-      await fetch('/api/search/cache/clear', { method: 'POST' });
+      await authFetch('/api/search/cache/clear', { method: 'POST' });
       await onRefreshStatus();
     } finally {
       setClearing(false);

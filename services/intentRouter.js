@@ -10,6 +10,7 @@
  */
 
 import { GoogleGenAI, Type } from '@google/genai';
+import { parseTeamsFromQuery } from './fastPredictionEngine.js';
 import {
   resolveFinalOutcome,
   sweepUnsettledOutcomes,
@@ -205,8 +206,12 @@ function detectAnalyticalOrMemoryQuestion(message) {
 }
 
 function detectExplicitPredictionRequest(message) {
+  const parsed = parseTeamsFromQuery(message);
+  if (parsed.homeTeam && parsed.awayTeam) {
+    return true;
+  }
   if (
-    /\b[A-Za-z][A-Za-z0-9.'\s-]{1,34}\s+(?:vs\.?|versus|against|v)\s+[A-Za-z][A-Za-z0-9.'\s-]{1,45}\b/i.test(
+    /\b[A-Za-z][A-Za-z0-9.'\s-]{1,34}\s+(?:vs\.?|versus|against|v\.?|x|@)\s+[A-Za-z][A-Za-z0-9.'\s-]{1,45}\b/i.test(
       message,
     )
   ) {
@@ -215,7 +220,7 @@ function detectExplicitPredictionRequest(message) {
   if (detectCatalogMetaQuestion(message)) {
     return false;
   }
-  if (findMarketsInQuery(message, 1).length > 0 && /\b(vs\.?|versus|against|v|for|match|game|predict|odds)\b/i.test(message)) {
+  if (findMarketsInQuery(message, 1).length > 0 && /\b(vs\.?|versus|against|v\.?|for|match|game|predict|odds)\b/i.test(message)) {
     return true;
   }
   return /\b(predict|prediction|forecast|odds|over\s*\d\.\d|under\s*\d\.\d|\bbtts\b|both teams to score|double\s*chance|\b1x2\b|draw\s*no\s*bet|asian\s*handicap|handicap\s*[+-]\d|easiest\s*outcome|best\s*(?:evidence\s*)?pick|who\s+will\s+win|who\s+wins\s+(?:between|tonight|today)|match\s+(?:preview|analysis|verdict)|(?:ndani|nani)\s+(?:awina|alewina|akawina)|odds\s+(?:za|ya)\s+|tiuzeni\s+za\s+.*?vs)\b/i.test(
@@ -293,7 +298,7 @@ function detectStrongCasualChat(message, mergedHistory) {
   return false;
 }
 
-async function resolveTeamFixtureSignal(message) {
+export async function resolveTeamFixtureSignal(message) {
   const terms = extractTeamQueryTerms(message);
   if (terms.length === 0) return null;
 
@@ -566,10 +571,88 @@ export async function classifyChatIntent({ message, sessionId, history = [], opt
 
   // 4. Explicit prediction / matchup intent
   if (detectExplicitPredictionRequest(cleanMsg)) {
+    const parsedTeams = parseTeamsFromQuery(cleanMsg);
+    if (parsedTeams.homeTeam && parsedTeams.awayTeam) {
+      return {
+        intent: CHAT_INTENTS.MATCH_PREDICTION,
+        confidence: 0.96,
+        reason: 'prediction_explicit_teams',
+        language: langInfo.language,
+        languageInfo: langInfo,
+        history: mergedHistory,
+        ambiguousFixture: {
+          homeTeam: parsedTeams.homeTeam,
+          awayTeam: parsedTeams.awayTeam,
+          competition: '',
+          isLive: false,
+          kickoff: 'Upcoming',
+          liveMatch: null,
+        },
+        blendConversationalOpener: false,
+      };
+    }
+
+    // Meta/debugging/how-to questions containing "prediction" or "odds" belong in conversational Q&A
+    const isMetaOrHelpAsk =
+      /\b(why|how\s+do|how\s+does|error|fail|failing|failed|broken|bug|issue|blocked|not\s+working|what\s+does|explain|fix|mean|meaning)\b/i.test(
+        cleanMsg,
+      );
+    if (isMetaOrHelpAsk) {
+      return {
+        intent: CHAT_INTENTS.CASUAL_CHAT,
+        confidence: 0.92,
+        reason: 'prediction_meta_or_debug_question',
+        language: langInfo.language,
+        languageInfo: langInfo,
+        history: mergedHistory,
+        ambiguousFixture: null,
+        blendConversationalOpener: false,
+      };
+    }
+
+    // Try resolving a single team against live/upcoming fixtures before falling back
+    const singleTeamSignal = await resolveTeamFixtureSignal(cleanMsg);
+    if (singleTeamSignal?.homeTeam && singleTeamSignal?.awayTeam) {
+      return {
+        intent: CHAT_INTENTS.MATCH_PREDICTION,
+        confidence: 0.9,
+        reason: 'prediction_single_team_resolved',
+        language: langInfo.language,
+        languageInfo: langInfo,
+        history: mergedHistory,
+        ambiguousFixture: singleTeamSignal,
+        blendConversationalOpener: true,
+      };
+    }
+
+    // Allow short contextual follow-ups ("what about over 2.5?", "check btts") when prior chat turn names a fixture
+    const hasRecentFixtureInHistory = [...mergedHistory]
+      .reverse()
+      .slice(0, 6)
+      .some((m) => {
+        const text = String(m?.text || m?.content || '');
+        const hit = text.match(/\b([A-Z][A-Za-z0-9'.&\- ]{1,30})\s+(?:vs\.?|versus)\s+([A-Z][A-Za-z0-9'.&\- ]{1,30})\b/);
+        return Boolean(hit);
+      });
+
+    if (hasRecentFixtureInHistory) {
+      return {
+        intent: CHAT_INTENTS.MATCH_PREDICTION,
+        confidence: 0.85,
+        reason: 'prediction_followup_from_history',
+        language: langInfo.language,
+        languageInfo: langInfo,
+        history: mergedHistory,
+        ambiguousFixture: null,
+        blendConversationalOpener: false,
+      };
+    }
+
+    // Generic slate / "predict today's games" / "best picks" with no team -> let conversational/fixtures assistant answer helpfully
     return {
       intent: CHAT_INTENTS.MATCH_PREDICTION,
-      confidence: 0.95,
-      reason: 'prediction_keywords',
+      confidence: 0.82,
+      reason: 'prediction_missing_teams',
       language: langInfo.language,
       languageInfo: langInfo,
       history: mergedHistory,

@@ -14,6 +14,8 @@ import type {
   ZmwSlipRecord,
   ZmwSlipsResponse,
 } from '../types/chat';
+import { auth } from '../lib/firebase';
+import { authFetch } from '../utils/authFetch';
 import { loadZmwSlipsCache, saveZmwSlipsCache } from '../utils/offlineStorage';
 
 interface ZmwBankrollTrackerProps {
@@ -120,9 +122,22 @@ export function ZmwBankrollTracker({
   const loadSlips = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
+    if (!auth?.currentUser) {
+      setSlips([]);
+      setSummary(null);
+      setLoading(false);
+      setNotice('Sign in to view and manage your private ZMW bet slips.');
+      return;
+    }
     try {
-      const res = await fetch('/api/archive/zmw-slips');
+      const res = await authFetch('/api/archive/zmw-slips');
       const data = (await res.json()) as ZmwSlipsResponse & { error?: string };
+      if (res.status === 401) {
+        setSlips([]);
+        setSummary(null);
+        setNotice('Sign in to view and manage your private ZMW bet slips.');
+        return;
+      }
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `Failed to load ZMW slips (${res.status})`);
       }
@@ -192,7 +207,7 @@ export function ZmwBankrollTracker({
     setErrorMsg(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/archive/zmw-slips', {
+      const res = await authFetch('/api/archive/zmw-slips', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -250,7 +265,7 @@ export function ZmwBankrollTracker({
     setActionBusyId(slipId);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/archive/zmw-slips/${slipId}/settle`, {
+      const res = await authFetch(`/api/archive/zmw-slips/${slipId}/settle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
@@ -280,7 +295,7 @@ export function ZmwBankrollTracker({
     setActionBusyId(slipId);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/archive/zmw-slips/${slipId}`, {
+      const res = await authFetch(`/api/archive/zmw-slips/${slipId}`, {
         method: 'DELETE',
       });
       const data = (await res.json()) as ZmwSlipsResponse & { error?: string };

@@ -316,19 +316,49 @@ export async function runCortexisTask(input: {
     };
   }
 
-  const result = await genesis.processTask({
-    intent: cleanIntent,
-    payload: Object.keys(payload).length > 0 ? payload : undefined,
-    role: input.role ?? 'operator',
-    permissionsGranted: [...DEFAULT_PERMISSIONS],
-    mode: input.mode ?? 'balanced',
-    model: input.model ?? 'gemini-4-hydrogen',
-    maxRefinementCycles:
+  const runWithDeadline = async (modeToUse: ThinkingMode, modelToUse: BrainModel, cycles: number, ms: number) => {
+    const taskPromise = genesis.processTask({
+      intent: cleanIntent,
+      payload: Object.keys(payload).length > 0 ? payload : undefined,
+      role: input.role ?? 'operator',
+      permissionsGranted: [...DEFAULT_PERMISSIONS],
+      mode: modeToUse,
+      model: modelToUse,
+      maxRefinementCycles: cycles,
+      verifyIndependently: Boolean(input.verifyIndependently && cycles > 0),
+    });
+    taskPromise.catch(() => {});
+    const timeoutToken = Symbol('cortexis_timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const out = await Promise.race([
+        taskPromise,
+        new Promise<typeof timeoutToken>((resolve) => {
+          timer = setTimeout(() => resolve(timeoutToken), ms);
+        }),
+      ]);
+      if (out === timeoutToken) {
+        throw new Error(`Cortexis task timed out after ${ms}ms`);
+      }
+      return out;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  let result: BrainResult;
+  try {
+    result = await runWithDeadline(
+      input.mode ?? 'balanced',
+      input.model ?? 'gemini-4-hydrogen',
       typeof input.maxRefinementCycles === 'number'
         ? Math.min(3, Math.max(0, input.maxRefinementCycles))
         : 1,
-    verifyIndependently: Boolean(input.verifyIndependently),
-  });
+      25000,
+    );
+  } catch {
+    result = await runWithDeadline('fast', 'gemini-3.1-flash-lite', 0, 15000);
+  }
 
   return {
     ...result,
@@ -409,10 +439,16 @@ export async function storeCortexisMemory(input: {
   });
 }
 
-export async function deleteCortexisMemory(id: string) {
+export async function deleteCortexisMemory(id: string, ownerUserId?: string, isAdmin = false) {
   const memoryMod = brain.getModule<MemoryModule>('memory');
   if (!memoryMod) throw new Error('Memory module is not registered.');
-  return memoryMod.forget(id);
+  if (isAdmin) {
+    return memoryMod.forget(id);
+  }
+  if (!ownerUserId) {
+    return false;
+  }
+  return memoryMod.forgetForUser(id, ownerUserId);
 }
 
 export function listCortexisForecasts(limit = 50) {
