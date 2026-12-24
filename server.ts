@@ -332,7 +332,7 @@ async function startServer() {
   });
 
   const memoryState = ensureMemoryReady();
-  logger.memory('READY', memoryState.mode.toUpperCase(), memoryState.dbPath);
+  logger.memory('READY', memoryState.provider.toUpperCase(), memoryState.dbPath);
 
   // Generous payload parsers for imports, smart match, and general requests
   app.use(
