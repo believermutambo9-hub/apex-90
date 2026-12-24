@@ -32,6 +32,7 @@ import {
   invalidateHistoricalDirectoryCache,
   isProviderCoolingDown,
   recordProviderCooldown,
+  runInDatabaseTransaction,
 } from './memoryService.js';
 import { syncEloRatings } from './eloRatingService.js';
 import { formatZambiaDate, formatZambiaIsoNow } from './zambiaTime.js';
@@ -693,8 +694,7 @@ export function persistNormalizedHistoricalBatch(records = [], { syncElo = true 
   // Compute alias validation audit BEFORE mutating SQLite so collision checks reflect prior DB state cleanly
   const aliasAudit = buildAliasAuditReport(records, db);
 
-  db.exec('BEGIN');
-  try {
+  runInDatabaseTransaction(db, () => {
     for (const rec of records) {
       const existing = checkExistingStmt.get(rec.fixtureKey);
       const insertRes = insertMatchStmt.run(
@@ -769,15 +769,7 @@ export function persistNormalizedHistoricalBatch(records = [], { syncElo = true 
         withShotStats += 1;
       }
     }
-    db.exec('COMMIT');
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // Ignore rollback errors
-    }
-    throw err;
-  }
+  });
 
   invalidateHistoricalDirectoryCache();
   if (syncElo && importedNew > 0) {
