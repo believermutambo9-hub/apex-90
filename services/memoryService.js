@@ -2124,6 +2124,35 @@ export function getDb() {
   return adapter.db;
 }
 
+/**
+ * Execute a synchronous unit of work atomically on both local SQLite and the
+ * libSQL remote connection. Remote libSQL statements must use the driver's
+ * transaction API; separate exec('BEGIN') / exec('COMMIT') calls do not share
+ * a transaction context across remote requests.
+ */
+export function runInDatabaseTransaction(db, callback) {
+  if (!db || typeof callback !== 'function') {
+    throw new TypeError('A database connection and transaction callback are required.');
+  }
+  if (typeof db.transaction === 'function') {
+    return db.transaction(callback)();
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = callback();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Preserve the original failure.
+    }
+    throw error;
+  }
+}
+
 export function ensureMemoryReady() {
   adapter.init();
   return {
