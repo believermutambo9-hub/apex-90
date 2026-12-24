@@ -4532,8 +4532,7 @@ export function upsertTeamEloBatch(records = [], { replaceAll = false } = {}) {
   const nowIso = new Date().toISOString();
 
   if (adapter.mode === 'sqlite' && adapter.db) {
-    adapter.db.exec('BEGIN');
-    try {
+    runInDatabaseTransaction(adapter.db, () => {
       if (replaceAll) {
         adapter.db.exec('DELETE FROM team_elo_ratings');
       }
@@ -4569,15 +4568,7 @@ export function upsertTeamEloBatch(records = [], { replaceAll = false } = {}) {
           nowIso,
         );
       }
-      adapter.db.exec('COMMIT');
-    } catch (err) {
-      try {
-        adapter.db.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback errors
-      }
-      throw err;
-    }
+    });
     return list.length;
   }
 
