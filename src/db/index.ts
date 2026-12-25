@@ -50,7 +50,7 @@ function buildPoolConfig(): PoolConfig {
     password: process.env.SQL_PASSWORD,
     database: resolveDatabaseName(),
     ssl: buildSslConfig(host),
-    max: Number.isFinite(maxRaw) && maxRaw >= 1 && maxRaw <= 50 ? maxRaw : 10,
+    max: Number.isFinite(maxRaw) && maxRaw >= 1 && maxRaw <= 50 ? maxRaw : 5,
     min: 0,
     connectionTimeoutMillis: 15000,
     idleTimeoutMillis: 30000,
