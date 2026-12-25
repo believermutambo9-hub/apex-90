@@ -27,6 +27,27 @@ import {
 } from '../src/db/schema.ts';
 
 const APPLY = process.argv.includes('--apply');
+
+// These core football datasets are not yet mapped into PostgreSQL. Refuse an
+// apply-mode migration while any contain data, rather than silently declaring
+// a partial migration successful.
+const UNMAPPED_SQLITE_TABLES = [
+  'match_history',
+  'historical_matches',
+  'historical_match_stats',
+  'live_matches_state',
+  'search_intel_archive',
+  'prediction_ledger',
+  'backfill_progress',
+  'chat_sessions',
+  'team_elo_ratings',
+  'provider_lookup_cache',
+  'provider_cooldowns',
+  'prediction_runs',
+  'verified_prediction_archive',
+  'team_crests',
+  'fixtures_snapshot',
+] as const;
 const SQLITE_PATH = path.resolve(process.env.FOOTBALL_DB_PATH || './data/football_memory.db');
 
 function hasTable(sqlite: DatabaseSync, name: string): boolean {
@@ -84,10 +105,22 @@ async function main() {
       verified_prediction_archive: countTable(sqlite, 'verified_prediction_archive'),
       stage4_verdicts: countTable(sqlite, 'stage4_verdicts'),
     };
+    const unmappedCounts = Object.fromEntries(
+      UNMAPPED_SQLITE_TABLES.map((tableName) => [tableName, countTable(sqlite, tableName)]),
+    );
+    const nonEmptyUnmapped = Object.entries(unmappedCounts).filter(([, count]) => Number(count) > 0);
     const beforePg = await pgCounts();
 
     console.log('\nSource SQLite row counts:', sourceCounts);
+    console.log('Unmapped source table row counts:', unmappedCounts);
     console.log('Target PostgreSQL counts (before):', beforePg);
+
+    if (APPLY && nonEmptyUnmapped.length > 0) {
+      const summary = nonEmptyUnmapped.map(([name, count]) => `${name}=${count}`).join(', ');
+      throw new Error(
+        `Migration blocked: core SQLite datasets are not yet mapped to PostgreSQL (${summary}). Source data was not modified.`,
+      );
+    }
 
     if (!APPLY) {
       console.log('\nDry-run complete. Re-run with `--apply` to execute the migration.');
