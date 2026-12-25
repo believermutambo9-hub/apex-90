@@ -38,7 +38,7 @@ Configure all secret values via the Render dashboard (`sync: false` in `render.y
 | `SQL_DB_NAME` | Target PostgreSQL database | App DB name |
 | `SQL_SSL` | TLS enforcement | `require` on Render (`false` only on Unix socket proxy) |
 | `SQL_SSL_CA` | Cloud SQL Server CA PEM (plain or base64) | Secret |
-| `SQL_POOL_MAX` | Pool cap (default `10`, clamped `1..50`) | `10` |
+| `SQL_POOL_MAX` | Pool cap (default `5`, clamped `1..50`) | `10` |
 | `SQL_ADMIN_USER` / `SQL_ADMIN_PASSWORD` | Migration-only credentials | Secret (CI/local only) |
 | `FIREBASE_PROJECT_ID` | Firebase project ID for Admin token verification | `apex-90` |\n| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase Admin service-account JSON (secret) | Secret JSON from the `apex-90` project |
 | `FIREBASE_CHECK_REVOKED` | Revocation check toggle | `false` (or `true` if IAM permits) |
