@@ -54,6 +54,7 @@ import {
 } from './services/calibratedBrainEngine.ts';
 import { desc } from 'drizzle-orm';
 import {
+  checkPostgresHealth,
   db,
   extractPgErrorMessage,
   isTransientPgConnectionError,
@@ -115,6 +116,7 @@ import memoryAgentRouter from './routes/memory.js';
 import memoryImportRouter from './routes/memoryImportRoute.js';
 import { createChatRouter } from './routes/chat.js';
 import archiveRouter from './routes/archive.js';
+import slipStreamRouter from './routes/slipStream.js';
 import {
   buildVerifiedExportReports,
   saveScreenshotRunAndVerifiedPicks,
@@ -366,6 +368,9 @@ async function startServer() {
   app.use('/api/archive', archiveRouter);
   logger.info('Registered verified archive & settlement routes: /api/archive/*');
 
+  app.use('/api/v1/slips', slipStreamRouter);
+  logger.info('Registered live SSE slip streaming route: POST /api/v1/slips/stream');
+
   /**
    * POST /api/export-verified
    * Filters a screenshot prediction queue strictly to 4/4-verified picks
@@ -532,6 +537,34 @@ async function startServer() {
   });
 
   /**
+   * GET /api/health
+   * Render / load-balancer readiness endpoint performing a lazy PostgreSQL check.
+   * Never exposes hostnames, credentials, or raw database error messages.
+   */
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    try {
+      const dbHealth = await checkPostgresHealth();
+      const statusCode = dbHealth.ok ? 200 : 503;
+      return res.status(statusCode).json({
+        ok: dbHealth.ok,
+        service: 'apex-90',
+        db: {
+          status: dbHealth.ok ? 'ok' : dbHealth.configured ? 'unreachable' : 'unconfigured',
+          latencyMs: dbHealth.latencyMs,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    } catch {
+      return res.status(503).json({
+        ok: false,
+        service: 'apex-90',
+        db: { status: 'unreachable', latencyMs: 0 },
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
+
+  /**
    * GET /api/health/checks
    * 1-click live health check for all 4 strict prediction dependencies:
    *   1. Historical Data (SQLite `match_history`)
@@ -542,8 +575,19 @@ async function startServer() {
   app.get('/api/health/checks', async (req: Request, res: Response) => {
     try {
       const probe = req.query.probe !== 'false';
-      const diagnostics = await runFourCheckHealthDiagnostics({ probe });
-      return res.json(diagnostics);
+      const [diagnostics, dbHealth] = await Promise.all([
+        runFourCheckHealthDiagnostics({ probe }),
+        probe
+          ? checkPostgresHealth()
+          : Promise.resolve({ configured: true, ok: true, latencyMs: 0 }),
+      ]);
+      return res.json({
+        ...diagnostics,
+        db: {
+          status: dbHealth.ok ? 'ok' : dbHealth.configured ? 'unreachable' : 'unconfigured',
+          latencyMs: dbHealth.latencyMs,
+        },
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       logger.error('GET /api/health/checks failed', msg);

@@ -6,17 +6,19 @@ export interface AuthRequest extends Request {
   user?: DecodedIdToken;
 }
 
-const DEFAULT_ADMIN_EMAILS = ['believermutambo8@gmail.com'];
-
 function getAllowedAdminEmails(): Set<string> {
   const raw = String(process.env.ADMIN_EMAILS || '').trim();
-  const list = raw
-    ? raw
-        .split(',')
-        .map((e) => e.trim().toLowerCase())
-        .filter(Boolean)
-    : DEFAULT_ADMIN_EMAILS;
-  return new Set(list);
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+function shouldCheckRevokedTokens(): boolean {
+  return String(process.env.FIREBASE_CHECK_REVOKED || '').trim().toLowerCase() === 'true';
 }
 
 export function isAdminUser(user?: DecodedIdToken | null): boolean {
@@ -29,14 +31,40 @@ export function isAdminUser(user?: DecodedIdToken | null): boolean {
   return user.email_verified === true && getAllowedAdminEmails().has(email);
 }
 
-async function verifyBearerToken(req: Request): Promise<DecodedIdToken | null> {
+function classifyAuthError(error: unknown): { code: string; message: string } {
+  const rawCode =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  if (rawCode === 'auth/id-token-expired') {
+    return {
+      code: 'token_expired',
+      message: 'Unauthorized: Session token has expired. Please sign in again.',
+    };
+  }
+  if (rawCode === 'auth/id-token-revoked') {
+    return {
+      code: 'token_revoked',
+      message: 'Unauthorized: Session token has been revoked. Please sign in again.',
+    };
+  }
+  return {
+    code: 'invalid_token',
+    message: 'Unauthorized: Invalid authentication token.',
+  };
+}
+
+function extractBearerToken(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
   }
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) return null;
-  return adminAuth.verifyIdToken(token);
+  return token || null;
+}
+
+async function verifyIdToken(token: string): Promise<DecodedIdToken> {
+  return adminAuth.verifyIdToken(token, shouldCheckRevokedTokens());
 }
 
 export const requireAuth = async (
@@ -44,23 +72,18 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction,
 ) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized: Missing token' });
-  }
-
-  const token = authHeader.slice('Bearer '.length).trim();
+  const token = extractBearerToken(req);
   if (!token) {
-    return res.status(401).json({ error: 'Unauthorized: Missing token' });
+    return res.status(401).json({ error: 'Unauthorized: Missing token', code: 'missing_token' });
   }
 
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
+    req.user = await verifyIdToken(token);
     return next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    const authErr = classifyAuthError(error);
+    console.warn(`Firebase ID token verification failed (${authErr.code})`);
+    return res.status(401).json({ error: authErr.message, code: authErr.code });
   }
 };
 
@@ -69,9 +92,10 @@ export const optionalAuth = async (
   _res: Response,
   next: NextFunction,
 ) => {
+  const token = extractBearerToken(req);
+  if (!token) return next();
   try {
-    const decoded = await verifyBearerToken(req);
-    if (decoded) req.user = decoded;
+    req.user = await verifyIdToken(token);
   } catch {
     // Non-blocking: ignore invalid optional token
   }
@@ -83,20 +107,27 @@ export const requireAdmin = async (
   res: Response,
   next: NextFunction,
 ) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized: Admin authentication required.' });
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({
+      error: 'Unauthorized: Admin authentication required.',
+      code: 'missing_token',
+    });
   }
 
   try {
-    const decodedToken = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+    const decodedToken = await verifyIdToken(token);
     req.user = decodedToken;
     if (!isAdminUser(decodedToken)) {
-      return res.status(403).json({ error: 'Forbidden: Authorized administrator access required.' });
+      return res.status(403).json({
+        error: 'Forbidden: Authorized administrator access required.',
+        code: 'forbidden',
+      });
     }
     return next();
   } catch (error) {
-    console.error('Error verifying admin Firebase ID token:', error);
-    return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    const authErr = classifyAuthError(error);
+    console.warn(`Admin Firebase ID token verification failed (${authErr.code})`);
+    return res.status(401).json({ error: authErr.message, code: authErr.code });
   }
 };

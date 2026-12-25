@@ -28,6 +28,13 @@ import {
   manualSettleZmwSlip,
 } from '../services/zmwSlipStore.js';
 import { isAdminUser, requireAdmin, requireAuth } from '../src/middleware/auth.ts';
+import { isPostgresConfigured } from '../src/db/index.ts';
+import {
+  createZmwSlipPg,
+  deleteZmwSlipPg,
+  listZmwSlipsAndSummaryPg,
+  manualSettleZmwSlipPg,
+} from '../src/db/appRecords.ts';
 import { TIMEZONE } from '../services/zambiaTime.js';
 
 const MAX_HISTORY_UPLOAD_BYTES = 15 * 1024 * 1024;
@@ -403,13 +410,18 @@ export function createArchiveRouter() {
    * GET /api/archive/zmw-slips
    * Lists tracked ZMW bet slips along with bankroll & ROI summary.
    */
-  router.get('/zmw-slips', requireAuth, (req, res) => {
+  router.get('/zmw-slips', requireAuth, async (req, res) => {
     try {
-      ensureMemoryReady();
       const status = typeof req.query?.status === 'string' ? req.query.status.trim() : '';
       const limit = req.query?.limit ? Number(req.query.limit) : 40;
       const ownerUid = isAdminUser(req.user) ? '' : String(req.user?.uid || '');
-      const result = listZmwSlipsAndSummary({ status, limit, ownerUid });
+      let result;
+      if (isPostgresConfigured()) {
+        result = await listZmwSlipsAndSummaryPg({ status, limit, ownerUid });
+      } else {
+        ensureMemoryReady();
+        result = listZmwSlipsAndSummary({ status, limit, ownerUid });
+      }
       return res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to list ZMW slips.';
@@ -422,19 +434,44 @@ export function createArchiveRouter() {
    * POST /api/archive/zmw-slips
    * Saves a staged ZMW bet slip owned by the authenticated user.
    */
-  router.post('/zmw-slips', requireAuth, (req, res) => {
+  router.post('/zmw-slips', requireAuth, async (req, res) => {
     try {
-      ensureMemoryReady();
       const { title, slipType, stakeZmw, legs, sourceType } = req.body ?? {};
       const ownerUid = String(req.user?.uid || '');
-      const created = createZmwSlip({ title, slipType, stakeZmw, legs, sourceType, ownerUid });
-      if (!created.ok) {
-        return res.status(created.statusCode || 400).json({
-          ok: false,
-          error: created.error || 'Failed to save ZMW slip.',
+      const listOwner = isAdminUser(req.user) ? '' : ownerUid;
+      let created;
+      let list;
+
+      if (isPostgresConfigured()) {
+        created = await createZmwSlipPg({
+          title,
+          slipType,
+          stakeZmw,
+          legs,
+          sourceType,
+          ownerUid,
+          ownerEmail: String(req.user?.email || ''),
+          ownerName: typeof req.user?.name === 'string' ? req.user.name : null,
         });
+        if (!created.ok) {
+          return res.status(created.statusCode || 400).json({
+            ok: false,
+            error: created.error || 'Failed to save ZMW slip.',
+          });
+        }
+        list = await listZmwSlipsAndSummaryPg({ ownerUid: listOwner });
+      } else {
+        ensureMemoryReady();
+        created = createZmwSlip({ title, slipType, stakeZmw, legs, sourceType, ownerUid });
+        if (!created.ok) {
+          return res.status(created.statusCode || 400).json({
+            ok: false,
+            error: created.error || 'Failed to save ZMW slip.',
+          });
+        }
+        list = listZmwSlipsAndSummary({ ownerUid: listOwner });
       }
-      const list = listZmwSlipsAndSummary({ ownerUid: isAdminUser(req.user) ? '' : ownerUid });
+
       return res.json({
         ok: true,
         slip: created.slip,
@@ -451,20 +488,36 @@ export function createArchiveRouter() {
   /**
    * POST /api/archive/zmw-slips/:id/settle
    */
-  router.post('/zmw-slips/:id/settle', requireAuth, (req, res) => {
+  router.post('/zmw-slips/:id/settle', requireAuth, async (req, res) => {
     try {
-      ensureMemoryReady();
       const { status } = req.body ?? {};
       const ownerUid = String(req.user?.uid || '');
       const isAdmin = isAdminUser(req.user);
-      const outcome = manualSettleZmwSlip(req.params.id, { status, ownerUid, isAdmin });
-      if (!outcome.ok) {
-        return res.status(outcome.statusCode || 400).json({
-          ok: false,
-          error: outcome.error || 'Invalid ZMW slip settlement request.',
-        });
+      const listOwner = isAdmin ? '' : ownerUid;
+      let outcome;
+      let list;
+
+      if (isPostgresConfigured()) {
+        outcome = await manualSettleZmwSlipPg(req.params.id, { status, ownerUid, isAdmin });
+        if (!outcome.ok) {
+          return res.status(outcome.statusCode || 400).json({
+            ok: false,
+            error: outcome.error || 'Invalid ZMW slip settlement request.',
+          });
+        }
+        list = await listZmwSlipsAndSummaryPg({ ownerUid: listOwner });
+      } else {
+        ensureMemoryReady();
+        outcome = manualSettleZmwSlip(req.params.id, { status, ownerUid, isAdmin });
+        if (!outcome.ok) {
+          return res.status(outcome.statusCode || 400).json({
+            ok: false,
+            error: outcome.error || 'Invalid ZMW slip settlement request.',
+          });
+        }
+        list = listZmwSlipsAndSummary({ ownerUid: listOwner });
       }
-      const list = listZmwSlipsAndSummary({ ownerUid: isAdmin ? '' : ownerUid });
+
       return res.json({
         ok: true,
         slip: outcome.slip,
@@ -481,19 +534,35 @@ export function createArchiveRouter() {
   /**
    * DELETE /api/archive/zmw-slips/:id
    */
-  router.delete('/zmw-slips/:id', requireAuth, (req, res) => {
+  router.delete('/zmw-slips/:id', requireAuth, async (req, res) => {
     try {
-      ensureMemoryReady();
       const ownerUid = String(req.user?.uid || '');
       const isAdmin = isAdminUser(req.user);
-      const outcome = deleteZmwSlip(req.params.id, { ownerUid, isAdmin });
-      if (!outcome.ok) {
-        return res.status(outcome.statusCode || 400).json({
-          ok: false,
-          error: outcome.error || 'Failed to delete ZMW slip.',
-        });
+      const listOwner = isAdmin ? '' : ownerUid;
+      let outcome;
+      let list;
+
+      if (isPostgresConfigured()) {
+        outcome = await deleteZmwSlipPg(req.params.id, { ownerUid, isAdmin });
+        if (!outcome.ok) {
+          return res.status(outcome.statusCode || 400).json({
+            ok: false,
+            error: outcome.error || 'Failed to delete ZMW slip.',
+          });
+        }
+        list = await listZmwSlipsAndSummaryPg({ ownerUid: listOwner });
+      } else {
+        ensureMemoryReady();
+        outcome = deleteZmwSlip(req.params.id, { ownerUid, isAdmin });
+        if (!outcome.ok) {
+          return res.status(outcome.statusCode || 400).json({
+            ok: false,
+            error: outcome.error || 'Failed to delete ZMW slip.',
+          });
+        }
+        list = listZmwSlipsAndSummary({ ownerUid: listOwner });
       }
-      const list = listZmwSlipsAndSummary({ ownerUid: isAdmin ? '' : ownerUid });
+
       return res.json({
         ok: true,
         summary: list.summary,

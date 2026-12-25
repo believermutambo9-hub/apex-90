@@ -1,0 +1,60 @@
+services:
+  - type: web
+    name: apex-90-oemv
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: npm ci && npm run lint && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_TIMEZONE
+        value: Africa/Lusaka
+      - key: DEFAULT_LOCALE
+        value: en-ZM
+      # Cloud SQL PostgreSQL (discrete settings — do NOT commit real values)
+      - key: SQL_HOST
+        sync: false
+      - key: SQL_PORT
+        value: "5432"
+      - key: SQL_USER
+        sync: false
+      - key: SQL_PASSWORD
+        sync: false
+      - key: SQL_DB_NAME
+        sync: false
+      - key: SQL_SSL
+        value: require
+      - key: SQL_SSL_CA
+        sync: false
+      - key: SQL_POOL_MAX
+        value: "10"
+      # Schema migration credentials (used only by drizzle-kit push)
+      - key: SQL_ADMIN_USER
+        sync: false
+      - key: SQL_ADMIN_PASSWORD
+        sync: false
+      # Firebase Authentication & Admin SDK
+      - key: FIREBASE_PROJECT_ID
+        value: apex-90
+      - key: FIREBASE_CHECK_REVOKED
+        value: "false"
+      - key: ADMIN_EMAILS
+        sync: false
+      # External AI / Search / Football providers
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SERPER_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: API_FOOTBALL_KEY
+        sync: false
+      - key: FOOTBALL_DATA_API_KEY
+        sync: false
+      - key: ZED_SEARCH_API_KEY
+        sync: false

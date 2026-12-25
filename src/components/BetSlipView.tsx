@@ -17,6 +17,8 @@ import type {
   TrackedSlipGroup,
 } from '../types/chat';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
+import { AnimatedAnalysisText } from './AnimatedAnalysisText';
+import { LivePredictionStream } from './LivePredictionStream';
 import { MarketCatalogBrowser } from './MarketCatalogBrowser';
 import { ZmwBankrollTracker } from './ZmwBankrollTracker';
 
@@ -410,6 +412,18 @@ export function BetSlipView({
               </div>
             </div>
           )}
+
+          <LivePredictionStream
+            requestedLegs={size}
+            marketMode={marketMode}
+            targetMarket={targetMarket}
+            minHitRate={minHitRate}
+            predictAllLeagues={true}
+            onResult={(streamedSlip) => {
+              setErrorMsg(null);
+              setSlip(streamedSlip);
+            }}
+          />
         </section>
 
         {errorMsg && (
@@ -424,7 +438,11 @@ export function BetSlipView({
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
             <div className="space-y-0.5">
               <div className="font-semibold">Honest Certainty Gate Notice</div>
-              <p className="leading-relaxed">{slip.shortfallNote}</p>
+              <AnimatedAnalysisText
+                text={slip.shortfallNote}
+                animate={!slip.cached}
+                className="text-xs text-amber-900 dark:text-amber-200"
+              />
             </div>
           </div>
         )}

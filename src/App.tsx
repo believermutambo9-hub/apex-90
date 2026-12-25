@@ -64,12 +64,6 @@ import { StudioHeroShowcase } from './components/StudioHeroShowcase';
 import { useAuth } from './contexts/AuthContext';
 import { useAgentMemories } from './hooks/useAgentMemories';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import {
-  ensureUserProfile,
-  subscribeUserSavedPredictions,
-  syncSavedPredictionToFirestore,
-  type FirestoreSavedPrediction,
-} from './services/firestoreSync';
 import type {
   CatalogMarketItem,
   ChatMessage,
@@ -544,7 +538,6 @@ export default function App() {
     toolsOpen,
   });
 
-  const [firestoreSavedCount, setFirestoreSavedCount] = useState<number | null>(null);
   const [verdictStats, setVerdictStats] = useState<Stage4VerdictStats | null>(null);
   const [stagedZmwLegs, setStagedZmwLegs] = useState<StagedZmwLeg[]>(() => loadInitialStagedZmwLegs());
   const [showDevTools, setShowDevTools] = useState<boolean>(() => {
@@ -657,32 +650,8 @@ export default function App() {
       void fetchSavedPredictions();
     } else {
       setSavedPredictions([]);
-      setFirestoreSavedCount(null);
     }
   }, [user, fetchSavedPredictions]);
-
-  useEffect(() => {
-    if (authLoading || !user?.uid || !user.emailVerified) return;
-    void ensureUserProfile({
-      uid: user.uid,
-      displayName: user.displayName,
-      preferredTheme: theme,
-      preferredPreset: searchPreset,
-    }).catch((err) => {
-      console.warn('Firestore profile sync skipped:', err);
-    });
-  }, [authLoading, searchPreset, theme, user?.displayName, user?.emailVerified, user?.uid]);
-
-  useEffect(() => {
-    if (authLoading || !user?.uid || !user.emailVerified) return;
-    const unsubscribe = subscribeUserSavedPredictions(
-      user.uid,
-      (rows: FirestoreSavedPrediction[]) => {
-        setFirestoreSavedCount(rows.length);
-      },
-    );
-    return unsubscribe;
-  }, [authLoading, user?.emailVerified, user?.uid]);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -1863,9 +1832,6 @@ export default function App() {
         body: JSON.stringify({ card }),
       });
       await parseApiResponse<Record<string, unknown>>(res, 'Unable to save prediction.');
-      if (user.uid && user.emailVerified) {
-        await syncSavedPredictionToFirestore(user.uid, card);
-      }
       setSavedMsgIds((prev) => ({ ...prev, [msgId]: true }));
       await fetchSavedPredictions();
     } catch (err) {
@@ -3526,7 +3492,6 @@ export default function App() {
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400">
                               {savedPredictions.length} saved picks
-                              {firestoreSavedCount !== null ? ` · ${firestoreSavedCount} synced` : ''}
                             </div>
                           </div>
                         </div>

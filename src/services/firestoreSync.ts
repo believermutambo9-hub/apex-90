@@ -79,6 +79,20 @@ export async function ensureUserProfile(params: {
       }
     }
   } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
+    if (
+      code === 'unavailable' ||
+      code === 'deadline-exceeded' ||
+      msg.includes('the client is offline') ||
+      msg.includes('could not reach cloud firestore backend')
+    ) {
+      console.warn('Firestore profile sync skipped while backend is temporarily unreachable.');
+      return;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

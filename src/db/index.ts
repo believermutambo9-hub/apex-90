@@ -1,26 +1,65 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
+import { Pool, type PoolConfig } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
 }
 
+function isUnixSocketHost(host?: string): boolean {
+  return typeof host === 'string' && host.trim().startsWith('/');
+}
+
+function buildSslConfig(host?: string): PoolConfig['ssl'] {
+  // Cloud SQL Auth Proxy / local Unix domain sockets do not support PostgreSQL SSL negotiation;
+  // encryption is already provided by the proxy tunnel.
+  if (isUnixSocketHost(host)) {
+    return false;
+  }
+  const mode = String(process.env.SQL_SSL || '').trim().toLowerCase();
+  if (!mode || mode === 'false' || mode === '0' || mode === 'disable') {
+    return false;
+  }
+  const rawCa = String(process.env.SQL_SSL_CA || '').trim();
+  if (rawCa) {
+    const caPem = rawCa.includes('-----BEGIN')
+      ? rawCa
+      : Buffer.from(rawCa, 'base64').toString('utf8');
+    return {
+      rejectUnauthorized: true,
+      ca: caPem,
+    };
+  }
+  return {
+    rejectUnauthorized: true,
+  };
+}
+
+function buildPoolConfig(): PoolConfig {
+  const host = process.env.SQL_HOST?.trim();
+  const portRaw = Number(process.env.SQL_PORT);
+  const maxRaw = Number(process.env.SQL_POOL_MAX);
+  return {
+    host,
+    port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 5432,
+    user: process.env.SQL_USER,
+    password: process.env.SQL_PASSWORD,
+    database: process.env.SQL_DB_NAME,
+    ssl: buildSslConfig(host),
+    max: Number.isFinite(maxRaw) && maxRaw >= 1 && maxRaw <= 50 ? maxRaw : 10,
+    min: 0,
+    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 30000,
+    keepAlive: true,
+  };
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      max: 10,
-      connectionTimeoutMillis: 15000,
-      idleTimeoutMillis: 30000,
-      keepAlive: true,
-    });
+    global._postgresPool = new Pool(buildPoolConfig());
 
     global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+      console.error('Unexpected error on idle SQL pool client:', extractPgErrorMessage(err));
     });
   }
   return global._postgresPool;
@@ -41,7 +80,10 @@ export function extractPgErrorMessage(err: unknown): string {
   const topMsg = typeof e.message === 'string' ? e.message.trim() : '';
 
   if (causeMsg) {
-    const detail = typeof e.cause?.detail === 'string' && e.cause.detail.trim() ? ` (${e.cause.detail.trim()})` : '';
+    const detail =
+      typeof e.cause?.detail === 'string' && e.cause.detail.trim()
+        ? ` (${e.cause.detail.trim()})`
+        : '';
     return `${causeCode ? `[${causeCode}] ` : ''}${causeMsg}${detail}`;
   }
   if (topMsg) {
@@ -51,7 +93,11 @@ export function extractPgErrorMessage(err: unknown): string {
 }
 
 export function isPostgresConfigured(): boolean {
-  return Boolean(process.env.SQL_HOST?.trim());
+  return Boolean(
+    process.env.SQL_HOST?.trim() &&
+      process.env.SQL_USER?.trim() &&
+      process.env.SQL_DB_NAME?.trim(),
+  );
 }
 
 export function isTransientPgConnectionError(err: unknown): boolean {
@@ -74,6 +120,39 @@ export function isPgUnavailableError(err: unknown): boolean {
   if (isTransientPgConnectionError(err)) return true;
   const text = extractPgErrorMessage(err).toLowerCase();
   return text.includes('does not exist') || text.includes('no pg_hba.conf');
+}
+
+export async function checkPostgresHealth(): Promise<{
+  configured: boolean;
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+}> {
+  if (!isPostgresConfigured()) {
+    return {
+      configured: false,
+      ok: false,
+      latencyMs: 0,
+      error: 'Database configuration is incomplete.',
+    };
+  }
+  const startedAt = Date.now();
+  try {
+    await pool.query('SELECT 1');
+    return {
+      configured: true,
+      ok: true,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    console.error('PostgreSQL health check failed:', extractPgErrorMessage(err));
+    return {
+      configured: true,
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: 'Primary database is currently unreachable.',
+    };
+  }
 }
 
 export const pool = createPool();

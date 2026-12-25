@@ -21,6 +21,16 @@ import {
   setAgentMemoryPinned,
 } from '../services/memoryStore.js';
 import { isAdminUser, requireAdmin, requireAuth } from '../src/middleware/auth.ts';
+import { isPostgresConfigured } from '../src/db/index.ts';
+import {
+  createUserMemoryPg,
+  deleteUnpinnedMemoriesPg,
+  deleteUserMemoryByIdPg,
+  exportAllMemoriesPg,
+  importMemoriesBatchPg,
+  listUserMemoriesPg,
+  setUserMemoryPinnedPg,
+} from '../src/db/appRecords.ts';
 import { logger } from '../services/logger.js';
 
 const router = express.Router();
@@ -29,7 +39,7 @@ const router = express.Router();
  * GET /api/memory
  * Lists persistent agent memories scoped to the authenticated user (admins see all).
  */
-router.get('/', requireAuth, (req, res) => {
+router.get('/', requireAuth, async (req, res) => {
   try {
     const type = typeof req.query.type === 'string' ? req.query.type.trim() : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -37,7 +47,9 @@ router.get('/', requireAuth, (req, res) => {
     const limit = Number.isFinite(Number(req.query.limit)) ? Number(req.query.limit) : 200;
     const ownerUid = isAdminUser(req.user) ? '' : String(req.user?.uid || '');
 
-    const result = listAgentMemories({ type, q, pinned, limit, ownerUid });
+    const result = isPostgresConfigured()
+      ? await listUserMemoriesPg({ type, q, pinned, limit, ownerUid })
+      : listAgentMemories({ type, q, pinned, limit, ownerUid });
     return res.json(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to list saved memories.';
@@ -50,7 +62,7 @@ router.get('/', requireAuth, (req, res) => {
  * POST /api/memory
  * Quick-adds a manual user note owned by the authenticated user.
  */
-router.post('/', requireAuth, (req, res) => {
+router.post('/', requireAuth, async (req, res) => {
   try {
     const body = req.body ?? {};
     const rawType = typeof body.memory_type === 'string' ? body.memory_type.trim().toLowerCase() : 'preference';
@@ -69,13 +81,24 @@ router.post('/', requireAuth, (req, res) => {
       });
     }
 
-    const created = createManualAgentMemory({
-      memory_type: memoryType,
-      subject_key: subjectKey,
-      content,
-      is_pinned: isPinned,
-      owner_uid: String(req.user?.uid || ''),
-    });
+    const ownerUid = String(req.user?.uid || '');
+    const created = isPostgresConfigured()
+      ? await createUserMemoryPg({
+          memory_type: memoryType,
+          subject_key: subjectKey,
+          content,
+          is_pinned: isPinned,
+          owner_uid: ownerUid,
+          owner_email: String(req.user?.email || ''),
+          owner_name: typeof req.user?.name === 'string' ? req.user.name : null,
+        })
+      : createManualAgentMemory({
+          memory_type: memoryType,
+          subject_key: subjectKey,
+          content,
+          is_pinned: isPinned,
+          owner_uid: ownerUid,
+        });
 
     if (!created.ok) {
       return res.status(400).json({ ok: false, error: created.error || 'Failed to save memory.' });
@@ -97,9 +120,11 @@ router.post('/', requireAuth, (req, res) => {
  * GET /api/memory/export
  * Downloads all saved agent memories as a clean JSON backup file (admin only).
  */
-router.get('/export', requireAdmin, (_req, res) => {
+router.get('/export', requireAdmin, async (_req, res) => {
   try {
-    const payload = exportAllAgentMemories();
+    const payload = isPostgresConfigured()
+      ? await exportAllMemoriesPg()
+      : exportAllAgentMemories();
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="apex90-memories-backup.json"');
     return res.status(200).send(JSON.stringify(payload, null, 2));
@@ -115,7 +140,7 @@ router.get('/export', requireAdmin, (_req, res) => {
  * Imports agent memories when payload contains `{ memories: [...] }` (2 MB max, admin only),
  * or passes through via `next()` to `routes/memoryImportRoute.js` for CSV/match-records.
  */
-router.post('/import', requireAdmin, (req, res, next) => {
+router.post('/import', requireAdmin, async (req, res, next) => {
   try {
     if (!req.body || typeof req.body !== 'object' || !Array.isArray(req.body.memories)) {
       return next();
@@ -129,7 +154,9 @@ router.post('/import', requireAdmin, (req, res, next) => {
       });
     }
 
-    const summary = importAgentMemoriesBatch(req.body.memories);
+    const summary = isPostgresConfigured()
+      ? await importMemoriesBatchPg(req.body.memories, String(req.user?.uid || ''))
+      : importAgentMemoriesBatch(req.body.memories);
     if (!summary.ok) {
       return res.status(summary.statusCode || 400).json({
         ok: false,
@@ -147,11 +174,13 @@ router.post('/import', requireAdmin, (req, res, next) => {
 
 /**
  * DELETE /api/memory/unpinned
- * Clears ONLY non-pinned rows (`COALESCE(is_pinned, 0) = 0`), admin only.
+ * Clears ONLY non-pinned rows, admin only.
  */
-router.delete('/unpinned', requireAdmin, (_req, res) => {
+router.delete('/unpinned', requireAdmin, async (_req, res) => {
   try {
-    const result = deleteUnpinnedAgentMemories();
+    const result = isPostgresConfigured()
+      ? await deleteUnpinnedMemoriesPg()
+      : deleteUnpinnedAgentMemories();
     if (!result.ok) {
       return res.status(result.statusCode || 500).json({
         ok: false,
@@ -170,7 +199,7 @@ router.delete('/unpinned', requireAdmin, (_req, res) => {
  * PATCH /api/memory/:id
  * Pins or unpins a specific memory row (owner or admin only).
  */
-router.patch('/:id', requireAuth, (req, res, next) => {
+router.patch('/:id', requireAuth, async (req, res, next) => {
   try {
     const rawId = String(req.params.id || '').trim();
     if (!/^\d+$/.test(rawId)) {
@@ -181,10 +210,13 @@ router.patch('/:id', requireAuth, (req, res, next) => {
       return res.status(400).json({ ok: false, error: 'Boolean "is_pinned" field is required.' });
     }
 
-    const result = setAgentMemoryPinned(rawId, is_pinned, {
+    const opts = {
       ownerUid: String(req.user?.uid || ''),
       isAdmin: isAdminUser(req.user),
-    });
+    };
+    const result = isPostgresConfigured()
+      ? await setUserMemoryPinnedPg(rawId, is_pinned, opts)
+      : setAgentMemoryPinned(rawId, is_pinned, opts);
     if (!result.ok) {
       return res.status(result.statusCode || 400).json({
         ok: false,
@@ -203,16 +235,19 @@ router.patch('/:id', requireAuth, (req, res, next) => {
  * DELETE /api/memory/:id
  * Deletes a single saved memory by numeric ID (owner or admin only).
  */
-router.delete('/:id', requireAuth, (req, res, next) => {
+router.delete('/:id', requireAuth, async (req, res, next) => {
   try {
     const rawId = String(req.params.id || '').trim();
     if (!/^\d+$/.test(rawId)) {
       return next();
     }
-    const result = deleteAgentMemoryById(rawId, {
+    const opts = {
       ownerUid: String(req.user?.uid || ''),
       isAdmin: isAdminUser(req.user),
-    });
+    };
+    const result = isPostgresConfigured()
+      ? await deleteUserMemoryByIdPg(rawId, opts)
+      : deleteAgentMemoryById(rawId, opts);
     if (!result.ok) {
       return res.status(result.statusCode || 400).json({
         ok: false,

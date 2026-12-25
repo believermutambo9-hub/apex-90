@@ -3,10 +3,12 @@ import * as dotenv from 'dotenv';
 
 dotenv.config();
 
-const sqlHost = process.env.SQL_HOST;
-const sqlDbName = process.env.SQL_DB_NAME;
-const user = process.env.SQL_ADMIN_USER;
-const password = process.env.SQL_ADMIN_PASSWORD;
+const sqlHost = process.env['SQL_HOST'];
+const sqlDbName = process.env['SQL_DB_NAME'];
+const user = process.env['SQL_ADMIN_USER'];
+const password = process.env['SQL_ADMIN_PASSWORD'];
+const portRaw = Number(process.env['SQL_PORT']);
+const sslMode = String(process.env['SQL_SSL'] || '').trim().toLowerCase();
 
 if (!sqlHost) {
   throw new Error('SQL_HOST must be set in environment variables.');
@@ -21,7 +23,8 @@ if (!password) {
   throw new Error('SQL_ADMIN_PASSWORD must be set in environment variables.');
 }
 
-console.log(`Using user: ${user} to connect to database.`);
+const isUnixSocket = sqlHost.trim().startsWith('/');
+const useSsl = !isUnixSocket && (sslMode === 'true' || sslMode === '1' || sslMode === 'require');
 
 export default defineConfig({
   schema: './src/db/schema.ts',
@@ -30,10 +33,11 @@ export default defineConfig({
   schemaFilter: ['public'],
   dbCredentials: {
     host: sqlHost,
+    port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 5432,
     user,
     password,
     database: sqlDbName,
-    ssl: false,
+    ssl: useSsl ? { rejectUnauthorized: true } : false,
   },
   verbose: true,
 });
