@@ -47,6 +47,8 @@ const UNMAPPED_SQLITE_TABLES = [
   'verified_prediction_archive',
   'team_crests',
   'fixtures_snapshot',
+  'market_odds_snapshots',
+  'conversation_turns',
 ] as const;
 const SQLITE_PATH = path.resolve(process.env.FOOTBALL_DB_PATH || './data/football_memory.db');
 
