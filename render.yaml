@@ -1,13 +1,13 @@
 services:
   - type: web
     name: apex-90-oemv
-    runtime: node
+    runtime: docker
     plan: free
     region: frankfurt
-    branch: main
-    buildCommand: npm ci && npm run lint && npm test && npm run build
-    startCommand: npm start
-    healthCheckPath: /api/health
+    branch: render-deployment-prep
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
     autoDeploy: false
     envVars:
       - key: NODE_ENV
@@ -16,7 +16,15 @@ services:
         value: Africa/Lusaka
       - key: DEFAULT_LOCALE
         value: en-ZM
-      # Cloud SQL PostgreSQL (discrete settings — do NOT commit real values)
+      # Cloud SQL Auth Proxy. The connection name is project:region:instance.
+      - key: CLOUD_SQL_CONNECTION_NAME
+        sync: false
+      # Set this to the path of a Render Secret File containing a dedicated
+      # service-account JSON with roles/cloudsql.client.
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        sync: false
+      # PostgreSQL application credentials. When the proxy is enabled,
+      # startup overrides SQL_HOST/SQL_PORT/SQL_SSL for the local proxy tunnel.
       - key: SQL_HOST
         sync: false
       - key: SQL_PORT
@@ -32,20 +40,22 @@ services:
       - key: SQL_SSL_CA
         sync: false
       - key: SQL_POOL_MAX
-        value: "10"
-      # Schema migration credentials (used only by drizzle-kit push)
+        value: "5"
+      # Schema migration credentials (used only by Drizzle migrations).
       - key: SQL_ADMIN_USER
         sync: false
       - key: SQL_ADMIN_PASSWORD
         sync: false
-      # Firebase Authentication & Admin SDK
+      # Firebase Authentication & Admin SDK.
       - key: FIREBASE_PROJECT_ID
         value: apex-90
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: FIREBASE_CHECK_REVOKED
         value: "false"
       - key: ADMIN_EMAILS
         sync: false
-      # External AI / Search / Football providers
+      # External AI / Search / Football providers.
       - key: GEMINI_API_KEY
         sync: false
       - key: SERPER_API_KEY
