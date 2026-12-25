@@ -11,8 +11,9 @@ function isUnixSocketHost(host?: string): boolean {
 }
 
 function buildSslConfig(host?: string): PoolConfig['ssl'] {
-  // Cloud SQL Auth Proxy / local Unix domain sockets do not support PostgreSQL SSL negotiation;
-  // encryption is already provided by the proxy tunnel.
+  // Unix-domain sockets do not use PostgreSQL SSL negotiation. For the TCP Auth Proxy,
+  // scripts/startWithProxy.js explicitly sets SQL_SSL=disable for the loopback hop;
+  // the proxy itself provides the encrypted connection to Cloud SQL.
   if (isUnixSocketHost(host)) {
     return false;
   }
