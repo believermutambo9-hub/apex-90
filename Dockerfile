@@ -31,6 +31,7 @@ COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/server.ts ./server.ts
 COPY --from=build /app/services ./services
+COPY --from=build /app/utils ./utils
 COPY --from=build /app/routes ./routes
 COPY --from=build /app/config ./config
 COPY --from=build /app/scripts ./scripts
