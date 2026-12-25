@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     region: frankfurt
-    branch: main
+    branch: render-deployment-prep
     buildCommand: npm ci && npm run lint && npm test && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
@@ -32,7 +32,7 @@ services:
       - key: SQL_SSL_CA
         sync: false
       - key: SQL_POOL_MAX
-        value: "10"
+        value: "5"
       # Schema migration credentials (used only by drizzle-kit push)
       - key: SQL_ADMIN_USER
         sync: false
