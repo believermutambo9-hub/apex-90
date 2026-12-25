@@ -35,6 +35,10 @@ function buildSslConfig(host?: string): PoolConfig['ssl'] {
   };
 }
 
+function resolveDatabaseName(): string {
+  return String(process.env.SQL_DB_NAME || process.env.SQL_DATABASE || '').trim();
+}
+
 function buildPoolConfig(): PoolConfig {
   const host = process.env.SQL_HOST?.trim();
   const portRaw = Number(process.env.SQL_PORT);
@@ -44,7 +48,7 @@ function buildPoolConfig(): PoolConfig {
     port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 5432,
     user: process.env.SQL_USER,
     password: process.env.SQL_PASSWORD,
-    database: process.env.SQL_DB_NAME,
+    database: resolveDatabaseName(),
     ssl: buildSslConfig(host),
     max: Number.isFinite(maxRaw) && maxRaw >= 1 && maxRaw <= 50 ? maxRaw : 10,
     min: 0,
@@ -96,7 +100,7 @@ export function isPostgresConfigured(): boolean {
   return Boolean(
     process.env.SQL_HOST?.trim() &&
       process.env.SQL_USER?.trim() &&
-      process.env.SQL_DB_NAME?.trim(),
+      resolveDatabaseName(),
   );
 }
 

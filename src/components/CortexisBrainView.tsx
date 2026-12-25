@@ -140,7 +140,7 @@ export function CortexisBrainView() {
       .filter((n) => Number.isFinite(n));
 
     try {
-      const res = await fetch('/api/brain/dispatch', {
+      const res = await authFetch('/api/brain/dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -2756,7 +2756,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/brain/dispatch', async (req: Request, res: Response) => {
+  app.post('/api/brain/dispatch', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const {
         intent,
@@ -2772,6 +2772,15 @@ async function startServer() {
       if (typeof intent !== 'string' || !intent.trim()) {
         return res.status(400).json({ error: 'A non-empty "intent" string is required.' });
       }
+
+      const callerIsAdmin = isAdminUser(req.user);
+      const effectiveRole: 'viewer' | 'operator' | 'developer' | 'admin' =
+        callerIsAdmin &&
+        (role === 'viewer' || role === 'operator' || role === 'developer' || role === 'admin')
+          ? role
+          : role === 'viewer'
+            ? 'viewer'
+            : 'operator';
 
       const result = await runCortexisTask({
         intent,
@@ -2790,12 +2799,9 @@ async function startServer() {
           model === 'gemini-3.1-flash-lite'
             ? model
             : 'gemini-4-hydrogen',
-        role:
-          role === 'viewer' || role === 'operator' || role === 'developer' || role === 'admin'
-            ? role
-            : 'operator',
+        role: effectiveRole,
         maxRefinementCycles: Number.isFinite(Number(maxRefinementCycles))
-          ? Number(maxRefinementCycles)
+          ? Math.max(0, Math.min(3, Number(maxRefinementCycles)))
           : 1,
         verifyIndependently: Boolean(verifyIndependently),
         includeLiveSearch: Boolean(includeLiveSearch),
@@ -2809,17 +2815,22 @@ async function startServer() {
     }
   });
 
-  app.post('/api/brain/assistant', async (req: Request, res: Response) => {
+  app.post('/api/brain/assistant', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const { message, conversationId, userId, payload, includeLiveSearch } = req.body ?? {};
       if (typeof message !== 'string' || !message.trim()) {
         return res.status(400).json({ error: 'A non-empty "message" string is required.' });
       }
 
+      const safeUserId =
+        isAdminUser(req.user) && typeof userId === 'string' && userId.trim()
+          ? userId.trim()
+          : req.user?.uid;
+
       const result = await runCortexisAssistantTurn({
         message,
         conversationId: typeof conversationId === 'string' ? conversationId : undefined,
-        userId: typeof userId === 'string' ? userId : undefined,
+        userId: safeUserId,
         payload:
           payload && typeof payload === 'object' && !Array.isArray(payload)
             ? (payload as Record<string, unknown>)

@@ -24,6 +24,9 @@ jobs:
       - name: Type-check
         run: npm run lint
 
+      - name: Run verification tests
+        run: npm test
+
       - name: Build application
         run: npm run build
 

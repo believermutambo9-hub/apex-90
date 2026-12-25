@@ -16,6 +16,7 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  Globe,
   ImagePlus,
   Layers,
   LayoutGrid,
@@ -487,6 +488,10 @@ export default function App() {
   const [excludeDomainsInput, setExcludeDomainsInput] = useState('');
   const [provider, setProvider] = useState<string>('auto');
   const [deepSearchMode, setDeepSearchMode] = useState<'auto' | 'always' | 'fast'>('auto');
+  const [liveWebSearch, setLiveWebSearch] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return window.localStorage.getItem('apex90_live_web_search') !== 'false';
+  });
   const [bypassCache, setBypassCache] = useState(false);
 
   const [sending, setSending] = useState(false);
@@ -578,6 +583,16 @@ export default function App() {
       window.localStorage.setItem('apex90_show_dev_tools', showDevTools ? 'true' : 'false');
     }
   }, [showDevTools]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('apex90_live_web_search', liveWebSearch ? 'true' : 'false');
+      } catch {
+        // Ignore storage limits
+      }
+    }
+  }, [liveWebSearch]);
 
   const handleAddToZmwSlip = useCallback((incomingLegs: StagedZmwLeg[]) => {
     if (!Array.isArray(incomingLegs) || incomingLegs.length === 0) return;
@@ -1112,6 +1127,8 @@ export default function App() {
                   : undefined,
             maxResults: 6,
             bypassCache,
+            liveWebSearch,
+            skipWebNews: !liveWebSearch,
           },
         }),
       });
@@ -2029,6 +2046,38 @@ export default function App() {
 
           {/* Zone 3: Compact Utility & Primary Action */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={liveWebSearch}
+              aria-label={liveWebSearch ? 'Disable live web search grounding' : 'Enable live web search grounding'}
+              title={
+                liveWebSearch
+                  ? 'Live web search grounding: ON (click to disable)'
+                  : 'Live web search grounding: OFF (click to enable)'
+              }
+              onClick={() => setLiveWebSearch((prev) => !prev)}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 ${
+                liveWebSearch
+                  ? 'border-emerald-200 bg-emerald-50/90 text-emerald-800 hover:bg-emerald-100/90 dark:border-emerald-700/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/60'
+                  : 'border-slate-200 bg-white/90 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-400 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Globe
+                className={`h-3.5 w-3.5 ${
+                  liveWebSearch ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400 dark:text-slate-500'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">Web</span>
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  liveWebSearch ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
             <button
               type="button"
               onClick={() => setToolsOpen(true)}

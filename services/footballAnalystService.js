@@ -431,6 +431,7 @@ function detectSlipGenerationIntent(message) {
 export async function runFootballChat(userMessage, chatHistory = [], options = {}) {
   const requestedMode =
     options.mode === 'general' || options.mode === 'football' ? options.mode : 'auto';
+  const webSearchEnabled = options.liveWebSearch !== false && !options.skipWebNews;
   const langInfo = detectZambianLanguage(userMessage);
   const effectiveLang =
     typeof options.language === 'string' && options.language.trim()
@@ -517,10 +518,16 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
 
   const modeDirective =
     requestedMode === 'general'
-      ? '\n\nMode Override: GENERAL WEB MODE is active. Use `web_search` if live lookup is needed. Answer directly without sports/betting terminology or `<prediction_json>`.'
+      ? webSearchEnabled
+        ? '\n\nMode Override: GENERAL WEB MODE is active. Use `web_search` if live lookup is needed. Answer directly without sports/betting terminology or `<prediction_json>`.'
+        : '\n\nMode Override: GENERAL MODE is active with LIVE WEB SEARCH DISABLED. Answer directly from existing knowledge and session context without performing web lookups or using sports/betting terminology.'
       : requestedMode === 'football'
         ? '\n\nMode Override: FOOTBALL INTELLIGENCE MODE is active. Use the football tools for match analysis and multi-market selection.'
         : '';
+
+  const webSearchDirective = !webSearchEnabled
+    ? '\n\nLive Web Search Grounding: DISABLED by user toggle for this turn. Do NOT attempt web lookups; rely strictly on local historical DB, structured API context, and prior conversation context, and note clearly if live news verification is skipped.'
+    : '';
 
   const languageDirective = `\n\nLanguage & Regional Directive: Detected user language is **${langInfo.label} (${effectiveLang})**. Mirror the user's language (Zambian English, Nyanja, Bemba, or code-switched blend) smoothly, keep standard football market names clear, express all times in **CAT (Africa/Lusaka, HH:mm CAT)**, and default monetary examples to **ZMW (Kwacha)**.`;
 
@@ -602,16 +609,19 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
     : '';
   const memoryBlock = sqliteMemory.hasHistory ? `\n\n${sqliteMemory.block}` : '';
 
-  const systemInstruction = `${UNIFIED_ASSISTANT_SYSTEM_PROMPT}\n\n${lusakaNow.promptLine}${languageDirective}${modeDirective}${blendDirective}${liveMatchBlock}${memoryBlock}${recallNote}`;
+  const systemInstruction = `${UNIFIED_ASSISTANT_SYSTEM_PROMPT}\n\n${lusakaNow.promptLine}${languageDirective}${modeDirective}${webSearchDirective}${blendDirective}${liveMatchBlock}${memoryBlock}${recallNote}`;
 
   const contents = [
     ...normalizeHistory(chatHistory),
     { role: 'user', parts: [{ text: userMessage.trim() }] },
   ];
 
-  const activeDeclarations =
+  const baseDeclarations =
     requestedMode === 'general' ? [WEB_SEARCH_TOOL] : UNIFIED_TOOL_DECLARATIONS;
-  const tools = [{ functionDeclarations: activeDeclarations }];
+  const activeDeclarations = webSearchEnabled
+    ? baseDeclarations
+    : baseDeclarations.filter((decl) => decl.name !== 'web_search');
+  const tools = activeDeclarations.length > 0 ? [{ functionDeclarations: activeDeclarations }] : undefined;
 
   const globalSources = [];
   const urlToCitationIndex = new Map();
@@ -678,7 +688,7 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             systemInstruction,
-            tools,
+            ...(tools ? { tools } : {}),
           },
         });
 
@@ -701,6 +711,17 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
         const args = fc.args || {};
 
         if (fc.name === 'web_search') {
+          if (!webSearchEnabled) {
+            return {
+              fc,
+              result: {
+                ok: false,
+                skipped: true,
+                text: 'Live web search grounding is disabled by the user toggle for this prompt.',
+                sources: [],
+              },
+            };
+          }
           const query =
             typeof args.query === 'string' && args.query.trim()
               ? args.query.trim()
@@ -1030,9 +1051,10 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
     }
 
     const shouldRunWebFallback =
-      requestedMode === 'general'
+      webSearchEnabled &&
+      (requestedMode === 'general'
         ? userMessage.trim().split(/\s+/).length >= 3 || /\b(news|latest|what|who|why|how|when|where|price|score|result)\b/i.test(userMessage)
-        : true;
+        : true);
 
     if (shouldRunWebFallback) {
       try {

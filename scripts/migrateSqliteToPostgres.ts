@@ -70,7 +70,7 @@ async function main() {
     return;
   }
   if (!isPostgresConfigured()) {
-    throw new Error('PostgreSQL environment variables (SQL_HOST, SQL_USER, SQL_DB_NAME) are not configured.');
+    throw new Error('PostgreSQL environment variables (SQL_HOST, SQL_USER, SQL_DB_NAME/SQL_DATABASE) are not configured.');
   }
 
   const sqlite = new DatabaseSync(SQLITE_PATH, { readOnly: true });

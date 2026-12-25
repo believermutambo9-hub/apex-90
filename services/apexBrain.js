@@ -752,6 +752,7 @@ async function handleMatchPrediction({ message, sessionId, intentResult, options
       targetMarket: activeLockedMarket,
       lockedMarket: activeLockedMarket,
       bypassCache: Boolean(options?.bypassCache),
+      skipWebNews: options?.liveWebSearch === false || Boolean(options?.skipWebNews),
     },
   );
 
@@ -1321,6 +1322,8 @@ export async function runApexBrainChat({
       language: chatLang,
       maxResults: Number.isFinite(Number(options?.maxResults)) ? Number(options.maxResults) : 6,
       bypassCache: Boolean(options?.bypassCache),
+      liveWebSearch: options?.liveWebSearch !== false && !options?.skipWebNews,
+      skipWebNews: options?.liveWebSearch === false || Boolean(options?.skipWebNews),
     });
     const replyText = String(newsRes?.text || '').trim();
     appendChatSessionTurns(sid, [
