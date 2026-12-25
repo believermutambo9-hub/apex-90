@@ -41,6 +41,8 @@ services:
       # Firebase Authentication & Admin SDK
       - key: FIREBASE_PROJECT_ID
         value: apex-90
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: FIREBASE_CHECK_REVOKED
         value: "false"
       - key: ADMIN_EMAILS
