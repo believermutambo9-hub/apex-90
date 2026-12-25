@@ -6,7 +6,7 @@
 - **Identity Provider**: Firebase Authentication (client) + Firebase Admin SDK (`src/lib/firebase-admin.ts`, `src/middleware/auth.ts`).
   - No hardcoded default administrator email exists in code.
   - Admin routes require either a verified Firebase custom claim (`admin: true` or `role: "admin"`) OR an explicit entry in `ADMIN_EMAILS` combined with `email_verified === true`.
-  - Token revocation checking is opt-in via `FIREBASE_CHECK_REVOKED=true` (requires `roles/firebaseauth.viewer` IAM on user-owned GCP projects; leave `false` on managed starter projects).
+  - Token revocation checking is opt-in via `FIREBASE_CHECK_REVOKED=true` (requires `roles/firebaseauth.viewer` IAM on user-owned GCP projects; leave `false` until that permission is granted).\n  - On Render, set `FIREBASE_SERVICE_ACCOUNT_JSON` to the complete service-account JSON as a secret environment variable, or mount a credential file and set `GOOGLE_APPLICATION_CREDENTIALS`. Never expose either credential through a `VITE_*` variable.
 - **Firestore Note**: Do not treat Firestore as a second competing database for application records. Cloud SQL PostgreSQL is authoritative for all records listed above.
 
 ## 2. Schema & Migrations
@@ -40,7 +40,7 @@ Configure all secret values via the Render dashboard (`sync: false` in `render.y
 | `SQL_SSL_CA` | Cloud SQL Server CA PEM (plain or base64) | Secret |
 | `SQL_POOL_MAX` | Pool cap (default `10`, clamped `1..50`) | `10` |
 | `SQL_ADMIN_USER` / `SQL_ADMIN_PASSWORD` | Migration-only credentials | Secret (CI/local only) |
-| `FIREBASE_PROJECT_ID` | Firebase project ID for Admin token verification | Your Firebase project ID |
+| `FIREBASE_PROJECT_ID` | Firebase project ID for Admin token verification | `apex-90` |\n| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase Admin service-account JSON (secret) | Secret JSON from the `apex-90` project |
 | `FIREBASE_CHECK_REVOKED` | Revocation check toggle | `false` (or `true` if IAM permits) |
 | `ADMIN_EMAILS` | Comma-separated verified admin emails | Explicit allowlist |
 
