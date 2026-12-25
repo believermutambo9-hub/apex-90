@@ -1,60 +1,97 @@
-# Apex-90 — Google Cloud SQL, Firebase Auth & Render Architecture Guide
+# Apex-90 — Cloud SQL, Firebase Auth and Render Deployment
 
-## 1. Architecture
-- **Hosting & Runtime**: Render Web Service (`apex-90-oemv`, `https://apex-90-oemv.onrender.com`), binding `0.0.0.0:$PORT`, health check at `GET /api/health` (returns HTTP `200` when PostgreSQL responds, `503` otherwise — zero secrets or hostnames exposed).
-- **Authoritative Database**: Google Cloud SQL (PostgreSQL) via `pg.Pool` + Drizzle ORM (`src/db/index.ts`, `src/db/schema.ts`). All user profiles (`users`), saved match cards (`saved_predictions`), user memories (`user_memories`), and ZMW bet slips (`zmw_slips`, `zmw_slip_legs`) persist transactionally in PostgreSQL.
-- **Identity Provider**: Firebase Authentication (client) + Firebase Admin SDK (`src/lib/firebase-admin.ts`, `src/middleware/auth.ts`).
-  - No hardcoded default administrator email exists in code.
-  - Admin routes require either a verified Firebase custom claim (`admin: true` or `role: "admin"`) OR an explicit entry in `ADMIN_EMAILS` combined with `email_verified === true`.
-  - Token revocation checking is opt-in via `FIREBASE_CHECK_REVOKED=true` (requires `roles/firebaseauth.viewer` IAM on user-owned GCP projects; leave `false` until that permission is granted).\n  - On Render, set `FIREBASE_SERVICE_ACCOUNT_JSON` to the complete service-account JSON as a secret environment variable, or mount a credential file and set `GOOGLE_APPLICATION_CREDENTIALS`. Never expose either credential through a `VITE_*` variable.
-- **Firestore Note**: Do not treat Firestore as a second competing database for application records. Cloud SQL PostgreSQL is authoritative for all records listed above.
+## 1. Current architecture and migration status
 
-## 2. Schema & Migrations
-Push schema changes with Drizzle Kit:
-```bash
-npx drizzle-kit push --config=src/db/drizzle.config.ts
+- **Hosting:** Render web service using the repository Dockerfile. The Blueprint keeps automatic deployment disabled.
+- **Authentication:** Firebase Authentication on the client and Firebase Admin SDK token verification on the server.
+- **PostgreSQL:** `src/db/index.ts` and Drizzle provide PostgreSQL persistence for the tables defined in `src/db/schema.ts`. These include user profiles, saved predictions, app memories, ZMW slips and football analytics tables.
+- **Important migration boundary:** The core football memory/history engine in `services/memoryService.js` and `services/memoryStore.js` still uses Node SQLite. PostgreSQL is **not yet authoritative for every football dataset**. The SQLite-to-PostgreSQL migration script intentionally blocks apply mode when known unmapped source tables contain data. Do not claim the full migration is complete until every production table has a mapping and source/target counts reconcile.
+
+## 2. Cloud SQL Auth Proxy on Render
+
+The Docker image includes the pinned Google Cloud SQL Auth Proxy binary. `scripts/startWithProxy.js` supervises the proxy and starts the Node application only after the proxy opens its local TCP listener.
+
+The proxy is enabled only when `CLOUD_SQL_CONNECTION_NAME` is configured. Its value must be the exact instance connection name in this format:
+
+```text
+PROJECT_ID:REGION:INSTANCE_ID
 ```
-Tables maintained in `src/db/schema.ts`:
-- Existing live tables preserved: `matches`, `teams`, `research_memory`, `predictions_ledger`, `sync_state`, `users`, `saved_predictions`.
-- Added tables: `user_memories`, `zmw_slips`, `zmw_slip_legs`, `verified_archive`, `stage4_verdicts`, `market_odds_snapshots`.
 
-## 3. Repeatable SQLite → Cloud SQL Data Migration
-Dry-run first (read-only, prints exact row counts):
+When enabled, the startup wrapper:
+1. Requires `GOOGLE_APPLICATION_CREDENTIALS` to point to a readable service-account JSON file.
+2. Starts Cloud SQL Auth Proxy on `127.0.0.1:SQL_PORT`.
+3. Sets `SQL_HOST=127.0.0.1` and `SQL_SSL=disable` for the local application-to-proxy hop. The proxy provides the encrypted connection to Cloud SQL.
+4. Stops the proxy when the application exits and fails startup if the proxy cannot become ready.
+
+The proxy service account must have `roles/cloudsql.client` on the Google Cloud project. Enable the Cloud SQL Admin API. Do not grant broad project-owner permissions just to make the proxy work.
+
+On Render, upload the service-account JSON as a **Secret File**, then set `GOOGLE_APPLICATION_CREDENTIALS` to the exact mounted file path. Use a dedicated service account for Cloud SQL rather than reusing the Firebase Admin identity. Never commit the JSON key or paste it into source code.
+
+Official Google setup guide: https://docs.cloud.google.com/sql/docs/postgres/sql-proxy
+
+## 3. PostgreSQL connection variables
+
+| Variable | Required when | Meaning |
+| --- | --- | --- |
+| `CLOUD_SQL_CONNECTION_NAME` | Using the Auth Proxy | Cloud SQL instance connection name (`project:region:instance`). |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Using the Auth Proxy | Path to the Render Secret File containing the proxy service-account JSON. |
+| `SQL_HOST` | Direct connection only | Cloud SQL IP/hostname. The proxy wrapper overrides it to `127.0.0.1` when proxy mode is enabled. |
+| `SQL_PORT` | Always | PostgreSQL port; normally `5432`. Also used as the local proxy listener port. |
+| `SQL_USER` | Always | Least-privilege PostgreSQL application user. |
+| `SQL_PASSWORD` | Always | Application database password, stored only as a Render secret. |
+| `SQL_DB_NAME` | Always | PostgreSQL database name (`SQL_DATABASE` is also accepted by the code). |
+| `SQL_SSL` | Direct connection | TLS mode. Proxy mode overrides this to `disable` for the local loopback connection. |
+| `SQL_SSL_CA` | Direct connection when required | Cloud SQL server CA certificate in PEM or base64 form. |
+| `SQL_POOL_MAX` | Optional | PostgreSQL pool limit; defaults to 5. |
+| `SQL_ADMIN_USER` / `SQL_ADMIN_PASSWORD` | Schema migration only | Elevated migration credentials; do not use as the runtime application account. |
+
+`SQL_SSL_CERT` is not read by the application and is not part of the supported configuration. Do not create it. The application reads `SQL_SSL` and `SQL_SSL_CA`.
+
+If the Auth Proxy is not configured, the app uses a direct PostgreSQL connection and requires `SQL_HOST` plus correctly validated TLS settings. Do not authorize `0.0.0.0/0` in Cloud SQL.
+
+## 4. Firebase Authentication
+
+- Set `FIREBASE_PROJECT_ID` to the Firebase project ID.
+- Set `FIREBASE_SERVICE_ACCOUNT_JSON` as a Render secret containing the Firebase Admin service-account JSON, or use a separately mounted credential file.
+- Never expose Firebase Admin credentials through `VITE_*` variables.
+- Server routes must verify Firebase ID tokens through Firebase Admin SDK.
+- Admin access must be based on verified custom claims or an explicit verified-email allowlist. No hardcoded default administrator identity is permitted.
+- Keep `FIREBASE_CHECK_REVOKED=false` unless the Firebase Admin service account has the required token-revocation lookup permission.
+
+## 5. Render deployment configuration
+
+The Blueprint describes the existing Docker-based Render service:
+- Dockerfile: `./Dockerfile`
+- Health check: `/health` (process liveness).
+- Database readiness: `/api/health` (returns 503 if PostgreSQL is unconfigured or unreachable).
+- Automatic deploy: disabled.
+- Branch: `render-deployment-prep`.
+
+The GitHub repair branch is not automatically deployed to Render. Review and merge changes deliberately, then deploy the intended staging branch. Do not change the live Render service branch or trigger deployment as part of this code repair.
+
+## 6. SQLite data migration — NOT COMPLETE
+
+The current `scripts/migrateSqliteToPostgres.ts` migration is a guarded partial migration. It maps selected application tables and reports counts, but it deliberately refuses `--apply` when known football-history tables remain unmapped and contain rows.
+
+Run a read-only dry run first:
+
 ```bash
 npx tsx scripts/migrateSqliteToPostgres.ts
 ```
-Apply inside a transaction with conflict-safe upserts (leaves SQLite untouched):
-```bash
-npx tsx scripts/migrateSqliteToPostgres.ts --apply
-```
 
-## 4. Environment Variables (Render Dashboard)
-Configure all secret values via the Render dashboard (`sync: false` in `render.yaml`):
-| Variable | Purpose | Recommended Staging Value |
-| --- | --- | --- |
-| `SQL_HOST` | Cloud SQL IP / hostname (or Unix socket inside GCP) | Cloud SQL public IP (with TLS) |
-| `SQL_PORT` | PostgreSQL port | `5432` |
-| `SQL_USER` / `SQL_PASSWORD` | Least-privilege app DB user | Secret |
-| `SQL_DB_NAME` | Target PostgreSQL database | App DB name |
-| `SQL_SSL` | TLS enforcement | `require` on Render (`false` only on Unix socket proxy) |
-| `SQL_SSL_CA` | Cloud SQL Server CA PEM (plain or base64) | Secret |
-| `SQL_POOL_MAX` | Pool cap (default `5`, clamped `1..50`) | `10` |
-| `SQL_ADMIN_USER` / `SQL_ADMIN_PASSWORD` | Migration-only credentials | Secret (CI/local only) |
-| `FIREBASE_PROJECT_ID` | Firebase project ID for Admin token verification | `apex-90` |\n| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase Admin service-account JSON (secret) | Secret JSON from the `apex-90` project |
-| `FIREBASE_CHECK_REVOKED` | Revocation check toggle | `false` (or `true` if IAM permits) |
-| `ADMIN_EMAILS` | Comma-separated verified admin emails | Explicit allowlist |
+Do not run `--apply` until all non-empty source tables have explicit PostgreSQL mappings, foreign-key ownership has been validated, rerun behavior is idempotent, and source/target row counts reconcile. The source SQLite database must remain untouched until a separately verified backup and rollback plan exist.
 
-## 5. Google Cloud SQL Networking Security
-- **Do NOT authorize `0.0.0.0/0`** on Cloud SQL.
-- On Render, either:
-  1. **Recommended (Production)**: Enable Cloud SQL Auth Proxy sidecar / Private Service Connect (no public IP exposure, automatic mTLS), OR
-  2. **Staging on Render Free Tier**: Copy Render's static outbound IP ranges into Cloud SQL Authorized Networks, set `SQL_SSL=require`, and supply the Cloud SQL Server CA certificate in `SQL_SSL_CA` (`rejectUnauthorized: true`).
+The current free Render service has ephemeral local storage. SQLite must not be treated as durable production storage there. Do not delete the tracked SQLite database or WAL files as part of this repair; first establish whether they contain required source data and migrate/backup them safely.
 
-## 6. Render Free-Tier Limitations & Rollback
-- Render Free Web Services spin down after inactivity (cold start ~30–60s) and have ephemeral local disk — never rely on local SQLite for user data on Render.
-- **Rollback**: Because `data/football_memory.db` is never deleted and `render.yaml` sets `autoDeploy: false`, staging rollback is simply redeploying the previous Render image / commit and keeping `SQL_*` intact.
+## 7. Verification and remaining external steps
 
-## 7. Realistic Recurring Cost Estimates (Monthly, USD)
-- **Render Web Service**: Free tier `$0` (spins down on idle) or Starter `$7/mo` (always-on, no cold starts).
-- **Google Cloud SQL for PostgreSQL**: `db-f1-micro` (shared-core, zonal) ~`$9–$15/mo` including small SSD storage; higher HA tiers cost significantly more.
-- **Firebase Authentication**: Spark/free tier covers standard email/Google sign-in up to 50,000 MAUs (`$0`).
+The repository CI validates dependencies, TypeScript, tests, frontend build, Docker image build and Docker Compose configuration. CI cannot prove live Cloud SQL or Firebase connectivity without the actual project credentials and instance configuration.
+
+Before live verification, configure:
+1. The Cloud SQL instance connection name.
+2. A dedicated Cloud SQL proxy service-account Secret File with `roles/cloudsql.client`.
+3. The PostgreSQL database, application username and password.
+4. The Firebase Admin service-account secret.
+5. Cloud SQL Admin API and required networking.
+
+Only report Cloud SQL as connected after `GET /api/health` and real CRUD/ownership tests succeed against the intended Cloud SQL instance.
