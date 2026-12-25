@@ -7,3 +7,7 @@ coverage/
 .env*
 !.env.example
 .brain-data/
+
+# SQLite runtime sidecar files (never commit active WAL/SHM state)
+*.db-wal
+*.db-shm
